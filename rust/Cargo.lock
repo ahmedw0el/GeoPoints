@@ -921,12 +921,11 @@ dependencies = [
 
 [[package]]
 name = "geopoints"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "android-activity",
  "eframe",
  "jni 0.21.1",
- "ndk-context",
  "proj4rs",
  "rfd",
  "winresource",

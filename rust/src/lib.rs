@@ -6,7 +6,10 @@ mod ui;
 use eframe::egui;
 use std::{
     path::{Path, PathBuf},
-    sync::{atomic::AtomicBool, Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicBool, AtomicI32},
+        Mutex, OnceLock,
+    },
 };
 
 type Incoming = Result<(String, Vec<u8>), String>;
@@ -16,6 +19,14 @@ pub(crate) static CTX: OnceLock<egui::Context> = OnceLock::new();
 pub(crate) static CFG: OnceLock<PathBuf> = OnceLock::new();
 pub(crate) static BACK: AtomicBool = AtomicBool::new(false);
 pub(crate) static HOME: AtomicBool = AtomicBool::new(true);
+/// System bar / cutout / keyboard insets in physical pixels: left, top, right, bottom.
+pub(crate) static INSETS: [AtomicI32; 4] = [AtomicI32::new(0), AtomicI32::new(0), AtomicI32::new(0), AtomicI32::new(0)];
+
+#[allow(unused_variables)]
+pub(crate) fn set_bars(light: bool) {
+    #[cfg(target_os = "android")]
+    android::call_bool("setLightBars", light);
+}
 
 pub(crate) fn post(r: Incoming) {
     *INBOX.lock().unwrap() = Some(r);
@@ -76,6 +87,7 @@ fn android_main(app: android_activity::AndroidApp) {
     if let Some(p) = app.internal_data_path() {
         let _ = CFG.set(p.join("geopoints.cfg"));
     }
+    let _ = android::APP.set(app.clone());
     let opts = eframe::NativeOptions { android_app: Some(app), ..Default::default() };
     let _ = eframe::run_native("GeoPoints", opts, Box::new(|cc| Ok(Box::new(ui::App::new(cc)))));
 }
@@ -83,21 +95,34 @@ fn android_main(app: android_activity::AndroidApp) {
 #[cfg(target_os = "android")]
 mod android {
     use jni::{
-        objects::{JByteArray, JObject, JString},
-        sys::jboolean,
+        objects::{JByteArray, JObject, JString, JValue},
+        sys::{jboolean, jint},
         JNIEnv, JavaVM,
     };
-    use std::sync::atomic::Ordering;
+    use std::sync::{atomic::Ordering, OnceLock};
 
-    pub fn pick() {
-        let c = ndk_context::android_context();
-        let Ok(vm) = (unsafe { JavaVM::from_raw(c.vm().cast()) }) else { return };
-        let Ok(mut env) = vm.attach_current_thread() else { return };
-        let act = unsafe { JObject::from_raw(c.context().cast()) };
-        let _ = env.call_method(&act, "openPicker", "()V", &[]);
+    pub static APP: OnceLock<android_activity::AndroidApp> = OnceLock::new();
+
+    fn call(method: &str, sig: &str, args: &[JValue]) -> Result<(), String> {
+        let app = APP.get().ok_or("app not ready")?;
+        let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) }.map_err(|e| e.to_string())?;
+        let mut env = vm.attach_current_thread().map_err(|e| e.to_string())?;
+        let act = unsafe { JObject::from_raw(app.activity_as_ptr().cast()) };
+        let r = env.call_method(&act, method, sig, args);
         if env.exception_check().unwrap_or(false) {
             let _ = env.exception_clear();
         }
+        r.map(|_| ()).map_err(|e| e.to_string())
+    }
+
+    pub fn pick() {
+        if let Err(e) = call("openPicker", "()V", &[]) {
+            crate::post(Err(format!("Cannot open the file picker: {e}")));
+        }
+    }
+
+    pub fn call_bool(method: &str, v: bool) {
+        let _ = call(method, "(Z)V", &[JValue::Bool(v as jboolean)]);
     }
 
     #[no_mangle]
@@ -106,6 +131,16 @@ mod android {
         match env.convert_byte_array(&data) {
             Ok(b) => crate::post(Ok((n, b))),
             Err(e) => crate::post(Err(e.to_string())),
+        }
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_com_geopoints_MainActivity_nativeInsets(_env: JNIEnv, _this: JObject, l: jint, t: jint, r: jint, b: jint) {
+        for (i, v) in [l, t, r, b].into_iter().enumerate() {
+            crate::INSETS[i].store(v, Ordering::Relaxed);
+        }
+        if let Some(c) = crate::CTX.get() {
+            c.request_repaint();
         }
     }
 

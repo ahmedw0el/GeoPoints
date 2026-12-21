@@ -63,6 +63,9 @@ fn setup_fonts(ctx: &Context) {
     f.families.insert(FontFamily::Monospace, vec!["ps".into()]);
     f.families.insert(bold(), vec!["psb".into()]);
     ctx.set_fonts(f);
+    if cfg!(target_os = "android") {
+        ctx.tessellation_options_mut(|t| t.feathering = false);
+    }
     ctx.global_style_mut(|s| {
         use egui::TextStyle::*;
         s.text_styles.insert(Body, FontId::new(15.0, FontFamily::Proportional));
@@ -166,6 +169,13 @@ const STYLES: [&str; 3] = ["Lines", "Dots", "Crosses"];
 const MARKS: [f32; 4] = [3.0, 4.0, 6.0, 8.0];
 
 const LOG: &[(&str, &str, &[&str])] = &[
+    ("v0.7", "Android fixes", &[
+        "FIXED: files could not be added. The app was calling the file picker on the wrong Android object, so nothing happened. It now calls the real activity and shows an error message if the picker cannot open.",
+        "NEW: Open with. Tap a TXT, CSV or KML file in any file manager (or use Share) and choose GeoPoints to load it directly.",
+        "FIXED: the header and menu icons were drawn under the status bar. The app now draws edge to edge and reads the real system bar, cutout and keyboard sizes, so nothing is covered. Status and navigation bar icons follow the Light or Dark theme.",
+        "FIXED: text running off the screen. Long file names are shortened in the header, and changelog, notes and detail text now wrap to the screen width.",
+        "Smoother scrolling and dragging: the app is now compiled for speed, and edge smoothing is turned off on phone screens where it is not needed.",
+        "Removed the example block from the home screen. The drop-file hint now shows only on Windows."]),
     ("v0.6", "Native Rust app", &[
         "Fully native: the interface is now drawn by Rust (egui, OpenGL). No WebView2, no browser engine, no JavaScript on Windows or Android.",
         "Much smaller and faster to start: one self-contained exe (no WebView2Loader.dll), fonts and icons are built in.",
@@ -263,6 +273,7 @@ pub struct App {
     show_opts: bool,
     rect: Rect,
     toast: Option<(String, bool, f64)>,
+    ins: (f32, f32, f32, f32),
 }
 
 impl App {
@@ -273,7 +284,7 @@ impl App {
         let mut a = App {
             page: Page::Home, drawer: false, dark, applied: None, crs: "auto".into(), crs_sel: "auto".into(), custom: String::new(),
             proj: None, wgs: wgs84(), proj_err: None, data: None, sel: None, sel_wgs: None, cx: 0.0, cy: 0.0, sc: 1.0, fit: false,
-            mode: Mode::Pan, wstart: None, show_opts: false, rect: Rect::ZERO, toast: None,
+            mode: Mode::Pan, wstart: None, show_opts: false, rect: Rect::ZERO, toast: None, ins: (0.0, 0.0, 0.0, 0.0),
             o: Opts { line: true, labels: true, desc: false, elev: false, grid: true, axis: true, scale: true, north: true, step: 0, style: 0, marker: 1 },
         };
         a.apply_crs(crs);
@@ -356,20 +367,23 @@ impl App {
             Page::Settings => "Settings".into(),
             Page::About => "About".into(),
         };
+        let (il, it, ir, _) = self.ins;
         egui::Panel::top("hdr")
-            .exact_size(54.0)
-            .frame(Frame::new().fill(p.panel).stroke(Stroke::new(1.0, p.line)).inner_margin(Margin::symmetric(8, 0)))
+            .exact_size(54.0 + it)
+            .frame(Frame::new().fill(p.panel).stroke(Stroke::new(1.0, p.line)).inner_margin(Margin { left: (8.0 + il).min(120.0) as i8, right: (8.0 + ir).min(120.0) as i8, top: it.min(120.0) as i8, bottom: 0 }))
             .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
                     if icon_btn(ui, "menu", 40.0, false, p).clicked() {
                         self.drawer = true;
                     }
-                    ui.label(RichText::new(title).font(FontId::new(17.0, bold())));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if self.page == Page::Plan && icon_btn(ui, "folder", 40.0, false, p).on_hover_text("Open file").clicked() {
-                            crate::pick_file();
-                        }
+                    let right = if self.page == Page::Plan { 48.0 } else { 0.0 };
+                    let w = (ui.available_width() - right - 8.0).max(40.0);
+                    ui.allocate_ui_with_layout(vec2(w, 40.0), Layout::left_to_right(Align::Center), |ui| {
+                        ui.add(egui::Label::new(RichText::new(title).font(FontId::new(17.0, bold()))).truncate());
                     });
+                    if self.page == Page::Plan && icon_btn(ui, "folder", 40.0, false, p).on_hover_text("Open file").clicked() {
+                        crate::pick_file();
+                    }
                 });
             });
     }
@@ -393,11 +407,14 @@ impl App {
                         if big_btn(ui, "folder", "Open file", p).clicked() {
                             crate::pick_file();
                         }
-                        ui.add_space(12.0);
-                        let (r, _) = ui.allocate_exact_size(vec2(cw.min(440.0), 54.0), Sense::hover());
-                        ui.painter().rect_stroke(r, 12.0, Stroke::new(1.5, p.line), StrokeKind::Inside);
-                        icon(ui.painter(), "upload", Rect::from_center_size(pos2(r.min.x + 34.0, r.center().y), vec2(22.0, 22.0)), p.muted);
-                        ui.painter().text(pos2(r.min.x + 58.0, r.center().y), Align2::LEFT_CENTER, "or drop a TXT, CSV or KML file here", FontId::new(14.0, FontFamily::Proportional), p.muted);
+                        #[cfg(not(target_os = "android"))]
+                        {
+                            ui.add_space(12.0);
+                            let (r, _) = ui.allocate_exact_size(vec2(cw.min(440.0), 54.0), Sense::hover());
+                            ui.painter().rect_stroke(r, 12.0, Stroke::new(1.5, p.line), StrokeKind::Inside);
+                            icon(ui.painter(), "upload", Rect::from_center_size(pos2(r.min.x + 34.0, r.center().y), vec2(22.0, 22.0)), p.muted);
+                            ui.painter().text(pos2(r.min.x + 58.0, r.center().y), Align2::LEFT_CENTER, "or drop a TXT, CSV or KML file here", FontId::new(14.0, FontFamily::Proportional), p.muted);
+                        }
                     });
                     section(ui, "Supported formats", p);
                     let items = [
@@ -416,17 +433,8 @@ impl App {
                             format_card(ui, it.0, it.1, it.2, p);
                         }
                     }
-                    section(ui, "Example", p);
-                    card(p).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.label(RichText::new("1,634351.571,816019.198,18.226,AS\n2,634349.695,816020.480,18.195,AS").monospace().color(p.accent2));
-                    });
                     ui.add_space(14.0);
-                    ui.horizontal_top(|ui| {
-                        let (r, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
-                        icon(ui.painter(), "info-circle", r, p.muted);
-                        ui.label(RichText::new("Pick your coordinate system once in Settings. Points are normalized to WGS84 (EPSG:4326).").size(13.0).color(p.muted));
-                    });
+                    ui.label(RichText::new("Pick your coordinate system once in Settings. Points are normalized to WGS84 (EPSG:4326).").size(13.0).color(p.muted));
                     ui.add_space(30.0);
                 });
             });
@@ -529,10 +537,7 @@ impl App {
                                 ui.label(RichText::new(*t).color(p.muted));
                             });
                             for i in items.iter() {
-                                ui.horizontal_top(|ui| {
-                                    ui.label(RichText::new("\u{2022}").color(p.accent));
-                                    ui.label(RichText::new(*i).size(13.5).color(p.muted));
-                                });
+                                ui.label(RichText::new(format!("\u{2022}  {i}")).size(13.5).color(p.muted));
                             }
                         });
                         ui.add_space(4.0);
@@ -570,7 +575,7 @@ impl App {
                         };
                         for (k, v) in [("Easting", pt.e.to_string()), ("Northing", pt.n.to_string()), ("Elevation", pt.z.to_string()), ("Description", if pt.d.is_empty() { "-".into() } else { pt.d.clone() }), ("WGS84", wg)] {
                             ui.label(RichText::new(k).size(13.0).color(p.muted));
-                            ui.label(RichText::new(v).size(13.0));
+                            ui.add(egui::Label::new(RichText::new(v).size(13.0)).wrap());
                             ui.end_row();
                         }
                     });
@@ -895,7 +900,7 @@ impl App {
         if self.show_opts {
             egui::Area::new(Id::new("opts")).order(egui::Order::Middle).fixed_pos(r.min + vec2(10.0, 62.0 + if r.width() < 560.0 { 44.0 } else { 0.0 })).show(ctx, |ui| {
                 Frame::new().fill(p.panel).stroke(Stroke::new(1.0, p.line)).corner_radius(14.0).inner_margin(12.0).show(ui, |ui| {
-                    ui.set_width(250.0);
+                    ui.set_width(250.0f32.min((r.width() - 40.0).max(160.0)));
                     ui.columns(2, |c| {
                         c[0].checkbox(&mut self.o.line, "Line");
                         c[1].checkbox(&mut self.o.labels, "Labels");
@@ -941,9 +946,9 @@ impl App {
         });
         let w = 280.0f32.min(screen.width() * 0.84);
         egui::Area::new(Id::new("drawer")).order(egui::Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
-            Frame::new().fill(p.panel).stroke(Stroke::new(1.0, p.line)).inner_margin(12.0).show(ui, |ui| {
+            Frame::new().fill(p.panel).stroke(Stroke::new(1.0, p.line)).inner_margin(Margin { left: (12.0 + self.ins.0).min(120.0) as i8, right: 12, top: (12.0 + self.ins.1).min(120.0) as i8, bottom: (12.0 + self.ins.3).min(120.0) as i8 }).show(ui, |ui| {
                 ui.set_width(w - 24.0);
-                ui.set_min_height(screen.height() - 24.0);
+                ui.set_min_height(screen.height() - 24.0 - self.ins.1 - self.ins.3);
                 ui.horizontal(|ui| {
                     let (r, _) = ui.allocate_exact_size(vec2(44.0, 44.0), Sense::hover());
                     logo(ui.painter(), r);
@@ -982,7 +987,7 @@ impl App {
         if let Some((m, err, until)) = self.toast.clone() {
             if now < until {
                 let screen = ctx.content_rect();
-                egui::Area::new(Id::new("toast")).order(egui::Order::Tooltip).anchor(Align2::CENTER_BOTTOM, vec2(0.0, -22.0)).show(ctx, |ui| {
+                egui::Area::new(Id::new("toast")).order(egui::Order::Tooltip).anchor(Align2::CENTER_BOTTOM, vec2(0.0, -22.0 - self.ins.3)).show(ctx, |ui| {
                     ui.set_max_width(screen.width() * 0.9);
                     Frame::new().fill(if err { Color32::from_rgb(220, 38, 38) } else { p.text }).corner_radius(12.0).inner_margin(Margin::symmetric(16, 10)).show(ui, |ui| {
                         ui.label(RichText::new(m).color(if err { Color32::WHITE } else { p.bg }));
@@ -1036,12 +1041,26 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         if self.applied != Some(self.dark) {
             apply_theme(&ctx, self.dark);
+            crate::set_bars(!self.dark);
             self.applied = Some(self.dark);
         }
+        let ppp = ctx.pixels_per_point().max(0.5);
+        let g = |i: usize| crate::INSETS[i].load(Ordering::Relaxed).max(0) as f32 / ppp;
+        self.ins = (g(0), g(1), g(2), g(3));
         self.poll(&ctx);
         self.keys(&ctx);
         let p = pal(self.dark);
         self.header(ui, p);
+        let (il, _, ir, ib) = self.ins;
+        if ib > 0.5 {
+            egui::Panel::bottom("ib").exact_size(ib).frame(Frame::NONE.fill(p.panel)).show(ui, |_| {});
+        }
+        if il > 0.5 {
+            egui::Panel::left("il").exact_size(il).frame(Frame::NONE.fill(p.panel)).show(ui, |_| {});
+        }
+        if ir > 0.5 {
+            egui::Panel::right("ir").exact_size(ir).frame(Frame::NONE.fill(p.panel)).show(ui, |_| {});
+        }
         egui::CentralPanel::default().frame(Frame::new().fill(p.bg)).show(ui, |ui| match self.page {
             Page::Home => self.home(ui, p),
             Page::Settings => self.settings(ui, p),
