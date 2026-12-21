@@ -211,7 +211,7 @@ fn parse_kml(s: &str) -> (Vec<Pt>, usize, bool) {
 }
 
 pub fn load(name: &str, bytes: &[u8]) -> Result<Data, String> {
-    let text = String::from_utf8_lossy(bytes);
+    let text = crate::text::decode(bytes);
     let text = text.trim_start_matches('\u{feff}');
     let kml = name.rsplit('.').next().map_or(false, |e| e.eq_ignore_ascii_case("kml"));
     let (pts, skipped, geo) = if kml { parse_kml(text) } else { parse_text(text) };

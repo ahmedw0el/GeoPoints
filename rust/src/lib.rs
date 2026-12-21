@@ -1,6 +1,8 @@
 mod export;
 mod icons;
+mod map;
 mod model;
+mod text;
 mod ui;
 
 use eframe::egui;
@@ -11,6 +13,9 @@ use std::{
         Mutex, OnceLock,
     },
 };
+
+#[cfg(not(target_os = "android"))]
+pub(crate) const AGENT: &str = concat!("GeoPoints/", env!("CARGO_PKG_VERSION"));
 
 type Incoming = Result<(String, Vec<u8>), String>;
 
@@ -93,7 +98,7 @@ fn android_main(app: android_activity::AndroidApp) {
 }
 
 #[cfg(target_os = "android")]
-mod android {
+pub(crate) mod android {
     use jni::{
         objects::{JByteArray, JObject, JString, JValue},
         sys::{jboolean, jint},
@@ -118,6 +123,22 @@ mod android {
     pub fn pick() {
         if let Err(e) = call("openPicker", "()V", &[]) {
             crate::post(Err(format!("Cannot open the file picker: {e}")));
+        }
+    }
+
+    pub fn fetch(url: &str, path: &str) {
+        let Some(app) = APP.get() else { return };
+        let Ok(vm) = (unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) }) else { return };
+        let Ok(mut env) = vm.attach_current_thread() else { return };
+        // Local strings are released with the frame.
+        let _ = env.with_local_frame(8, |env| -> Result<(), jni::errors::Error> {
+            let (u, p) = (env.new_string(url)?, env.new_string(path)?);
+            let act = unsafe { JObject::from_raw(app.activity_as_ptr().cast()) };
+            env.call_method(&act, "fetchTile", "(Ljava/lang/String;Ljava/lang/String;)V", &[JValue::Object(&u), JValue::Object(&p)])?;
+            Ok(())
+        });
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
         }
     }
 

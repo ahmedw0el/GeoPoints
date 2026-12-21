@@ -1,5 +1,5 @@
 #![allow(deprecated)]
-use crate::{icons, model::*, BACK, CTX, HOME, INBOX};
+use crate::{icons, map, model::*, text::rtl, BACK, CTX, HOME, INBOX};
 use eframe::egui::{
     self, pos2, vec2, Align, Align2, Color32, Context, FontFamily, FontId, Frame, Id, Layout, Margin, Pos2, Rect, RichText,
     Sense, Shape, Stroke, StrokeKind, Ui,
@@ -60,9 +60,10 @@ fn setup_fonts(ctx: &Context) {
     f.families.clear();
     f.font_data.insert("ps".into(), Arc::new(egui::FontData::from_static(include_bytes!("../assets/PublicSans-Regular.ttf"))));
     f.font_data.insert("psb".into(), Arc::new(egui::FontData::from_static(include_bytes!("../assets/PublicSans-SemiBold.ttf"))));
-    f.families.insert(FontFamily::Proportional, vec!["ps".into()]);
-    f.families.insert(FontFamily::Monospace, vec!["ps".into()]);
-    f.families.insert(bold(), vec!["psb".into()]);
+    f.font_data.insert("ar".into(), Arc::new(egui::FontData::from_static(include_bytes!("../assets/NotoSansArabic-Regular.ttf"))));
+    f.families.insert(FontFamily::Proportional, vec!["ps".into(), "ar".into()]);
+    f.families.insert(FontFamily::Monospace, vec!["ps".into(), "ar".into()]);
+    f.families.insert(bold(), vec!["psb".into(), "ar".into()]);
     ctx.set_fonts(f);
     if cfg!(target_os = "android") {
         ctx.tessellation_options_mut(|t| t.feathering = false);
@@ -76,6 +77,7 @@ fn setup_fonts(ctx: &Context) {
         s.text_styles.insert(Heading, FontId::new(22.0, bold()));
         s.spacing.interact_size.y = 34.0;
         s.spacing.item_spacing = vec2(8.0, 8.0);
+        s.interaction.selectable_labels = false;
     });
 }
 
@@ -155,31 +157,58 @@ fn big_btn(ui: &mut Ui, ic: &str, text: &str, p: Pal) -> egui::Response {
     resp
 }
 
-/// Extra touch speed and fling on top of egui's own drag scrolling. Call inside a ScrollArea.
-fn boost(ui: &mut Ui) {
-    let id = ui.id().with("fling");
-    let area = ui.clip_rect();
-    let (down, start, delta, vel, dt, touch) = ui.input(|i| (i.pointer.primary_down(), i.pointer.press_origin(), i.pointer.delta().y, i.pointer.velocity().y, i.stable_dt.min(0.05), i.any_touches() || cfg!(target_os = "android")));
-    if !touch {
-        return;
-    }
-    let mut v: f32 = ui.data(|d| d.get_temp(id)).unwrap_or(0.0);
-    let mut dy = 0.0;
+#[derive(Clone, Copy, Default)]
+struct Scroll {
+    offset: f32,
+    max: f32,
+    vel: f32,
+    dragging: bool,
+    area: Option<Rect>,
+}
+
+/// Vertical scroll area with its own touch drag and fling; never scrolls past the content.
+fn scroll(ui: &mut Ui, salt: &str, speed: f32, add: impl FnOnce(&mut Ui)) {
+    let id = ui.id().with(salt);
+    let mut s: Scroll = ui.data(|d| d.get_temp(id)).unwrap_or_default();
+    let (down, start, delta, vel, dt, decided) = ui.input(|i| (i.pointer.primary_down(), i.pointer.press_origin(), i.pointer.delta().y, i.pointer.velocity().y, i.stable_dt.min(0.05), i.pointer.is_decidedly_dragging()));
+    let mut moved = false;
     if down {
-        v = 0.0;
-        if start.is_some_and(|p| area.contains(p)) {
-            dy = delta * 0.8;
-            v = vel;
+        s.vel = 0.0;
+        if decided && start.zip(s.area).is_some_and(|(p, a)| a.contains(p)) {
+            // Include the distance travelled before the drag was recognised.
+            let first = if s.dragging { delta } else { ui.input(|i| i.pointer.interact_pos().map_or(0.0, |p| p.y - start.map_or(p.y, |o| o.y))) };
+            s.offset -= first * speed;
+            s.dragging = true;
+            moved = true;
         }
-    } else if v.abs() > 40.0 {
-        dy = v * dt * 1.2;
-        v *= (-2.5 * dt).exp();
-        ui.ctx().request_repaint();
+    } else {
+        if s.dragging {
+            s.vel = vel * speed;
+            s.dragging = false;
+        }
+        if s.vel.abs() > 30.0 {
+            s.offset -= s.vel * dt;
+            s.vel *= (-2.0 * dt).exp();
+            moved = true;
+            ui.ctx().request_repaint();
+        }
     }
-    ui.data_mut(|d| d.insert_temp(id, v));
-    if dy != 0.0 {
-        ui.scroll_with_delta_animation(vec2(0.0, dy), egui::style::ScrollAnimation::none());
+    let mut area = egui::ScrollArea::vertical()
+        .id_salt(salt)
+        .auto_shrink([false, false])
+        .scroll_source(egui::scroll_area::ScrollSource { drag: egui::scroll_area::DragScroll::Never, ..Default::default() });
+    if moved {
+        s.offset = s.offset.clamp(0.0, s.max);
+        if s.offset <= 0.0 || s.offset >= s.max {
+            s.vel = 0.0;
+        }
+        area = area.vertical_scroll_offset(s.offset);
     }
+    let out = area.show(ui, add);
+    s.offset = out.state.clamped_offset().y;
+    s.max = (out.content_size.y - out.inner_rect.height()).max(0.0);
+    s.area = Some(out.inner_rect);
+    ui.data_mut(|d| d.insert_temp(id, s));
 }
 
 fn recent_dir() -> std::path::PathBuf {
@@ -210,6 +239,11 @@ const STYLES: [&str; 3] = ["Lines", "Dots", "Crosses"];
 const MARKS: [f32; 4] = [3.0, 4.0, 6.0, 8.0];
 
 const LOG: &[(&str, &str, &[&str])] = &[
+    ("v0.9", "Maps and Arabic", &[
+        "Street and topographic map layers (needs internet and a source CRS).",
+        "Arabic text, including Windows-1256 files.",
+        "Black or white plan background.",
+        "New home screen, scroll speed setting, no more scrolling past the end."]),
     ("v0.8", "Review and compact plan", &[
         "Review and edit a file before opening it; recent files on the home screen.",
         "Full-screen plan with a collapsible bottom toolbar and a point info popup.",
@@ -280,8 +314,21 @@ fn load_cfg() -> (bool, String) {
     (dark, crs)
 }
 
+fn cfg_set(key: &str, v: impl std::fmt::Display) {
+    let t = std::fs::read_to_string(crate::cfg_path()).unwrap_or_default();
+    let mut l: Vec<String> = t.lines().filter(|l| l.split_once('=').is_some_and(|(k, _)| k != key)).map(String::from).collect();
+    l.push(format!("{key}={v}"));
+    let _ = std::fs::write(crate::cfg_path(), l.join("\n"));
+}
+
+fn cfg_num(key: &str, default: f32) -> f32 {
+    let t = std::fs::read_to_string(crate::cfg_path()).unwrap_or_default();
+    t.lines().find_map(|l| l.split_once('=').filter(|(k, _)| *k == key)?.1.trim().parse().ok()).unwrap_or(default)
+}
+
 fn save_cfg(dark: bool, crs: &str) {
-    let _ = std::fs::write(crate::cfg_path(), format!("theme={}\ncrs={}\n", if dark { "dark" } else { "light" }, crs));
+    cfg_set("theme", if dark { "dark" } else { "light" });
+    cfg_set("crs", crs);
 }
 
 struct Opts {
@@ -325,6 +372,10 @@ pub struct App {
     draft: Option<(String, String)>,
     recent: Vec<String>,
     bar: bool,
+    speed: f32,
+    back: usize,
+    layer: usize,
+    tiles: map::Tiles,
     ins: (f32, f32, f32, f32),
 }
 
@@ -336,7 +387,7 @@ impl App {
         let mut a = App {
             page: Page::Home, drawer: false, dark, applied: None, crs: "auto".into(), crs_sel: "auto".into(), custom: String::new(),
             proj: None, wgs: wgs84(), proj_err: None, data: None, sel: None, sel_wgs: None, cx: 0.0, cy: 0.0, sc: 1.0, fit: false,
-            mode: Mode::Pan, wstart: None, show_opts: false, rect: Rect::ZERO, toast: None, draft: None, recent: recent_list(), bar: true, ins: (0.0, 0.0, 0.0, 0.0),
+            mode: Mode::Pan, wstart: None, show_opts: false, rect: Rect::ZERO, toast: None, draft: None, recent: recent_list(), bar: true, speed: cfg_num("speed", 2.0).clamp(1.0, 4.0), back: cfg_num("back", 0.0) as usize % 3, layer: cfg_num("map", 0.0) as usize % 3, tiles: Default::default(), ins: (0.0, 0.0, 0.0, 0.0),
             o: Opts { line: false, labels: false, desc: false, elev: false, grid: true, axis: true, scale: true, north: true, step: 0, style: 0, marker: 1 },
         };
         a.apply_crs(crs);
@@ -376,7 +427,7 @@ impl App {
     }
 
     fn review(&mut self, name: String, bytes: Vec<u8>) {
-        self.draft = Some((name, String::from_utf8_lossy(&bytes).into_owned()));
+        self.draft = Some((name, crate::text::decode(&bytes)));
         self.page = Page::Review;
         self.drawer = false;
     }
@@ -444,76 +495,82 @@ impl App {
                     if icon_btn(ui, "menu", 40.0, false, p).clicked() {
                         self.drawer = true;
                     }
-                    let right = if self.page == Page::Plan { 96.0 } else { 48.0 };
-                    let w = (ui.available_width() - right - 8.0).max(40.0);
-                    ui.allocate_ui_with_layout(vec2(w, 40.0), Layout::left_to_right(Align::Center), |ui| {
-                        ui.add(egui::Label::new(RichText::new(title).font(FontId::new(17.0, bold()))).truncate());
-                    });
-                    if self.page == Page::Plan && icon_btn(ui, "folder", 40.0, false, p).on_hover_text("Open file").clicked() {
-                        crate::pick_file();
-                    }
-                    if self.page != Page::About && icon_btn(ui, "info-circle", 40.0, false, p).on_hover_text("About").clicked() {
-                        self.page = Page::About;
+                    if self.page == Page::Home {
+                        let bar = ui.max_rect();
+                        let g = ui.painter().layout_no_wrap("GeoPoints".into(), FontId::new(19.0, bold()), p.text);
+                        let x = bar.center().x - (g.size().x + 40.0) / 2.0;
+                        logo(ui.painter(), Rect::from_min_size(pos2(x, bar.center().y - 16.0), vec2(32.0, 32.0)));
+                        ui.painter().galley(pos2(x + 40.0, bar.center().y - g.size().y / 2.0), g, p.text);
+                    } else if self.page == Page::Plan {
+                        let w = (ui.available_width() - 8.0).max(40.0);
+                        let (r, resp) = ui.allocate_exact_size(vec2(w, 40.0), Sense::click());
+                        let g = ui.painter().layout(rtl(&title), FontId::new(16.0, bold()), p.text, f32::INFINITY);
+                        let tw = g.size().x.min(w - 44.0);
+                        let chip = Rect::from_min_size(r.min, vec2(tw + 44.0, 40.0));
+                        ui.painter().rect(chip, 10.0, p.card, Stroke::new(1.0, p.line), StrokeKind::Inside);
+                        icon(ui.painter(), "list", Rect::from_center_size(pos2(chip.min.x + 18.0, r.center().y), vec2(20.0, 20.0)), p.accent);
+                        ui.painter_at(chip.shrink2(vec2(6.0, 0.0))).galley(pos2(chip.min.x + 34.0, r.center().y - g.size().y / 2.0), g, p.text);
+                        if resp.on_hover_text("Points review").clicked() {
+                            self.page = Page::Review;
+                        }
+                    } else {
+                        ui.add(egui::Label::new(RichText::new(rtl(&title)).font(FontId::new(17.0, bold()))).truncate());
                     }
                 });
             });
     }
 
     fn home(&mut self, ui: &mut Ui, p: Pal) {
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            let w = ui.available_width();
-            let cw = (w - 32.0).min(760.0);
-            ui.horizontal_top(|ui| {
-                ui.add_space(((w - cw) / 2.0).max(0.0));
-                ui.vertical(|ui| {
-                    ui.set_width(cw);
-                    ui.add_space(26.0);
-                    ui.vertical_centered(|ui| {
-                        let (r, _) = ui.allocate_exact_size(vec2(92.0, 92.0), Sense::hover());
-                        logo(ui.painter(), r);
-                        ui.add_space(8.0);
-                        ui.label(RichText::new("GeoPoints").font(FontId::new(30.0, bold())));
-                        ui.label(RichText::new("Plot survey points on a plan from a simple text, CSV or KML file.").color(p.muted));
-                        ui.add_space(14.0);
-                        if big_btn(ui, "folder", "Open file", p).clicked() {
-                            crate::pick_file();
-                        }
-                        #[cfg(not(target_os = "android"))]
-                        {
-                            ui.add_space(12.0);
-                            let (r, _) = ui.allocate_exact_size(vec2(cw.min(440.0), 54.0), Sense::hover());
-                            ui.painter().rect_stroke(r, 12.0, Stroke::new(1.5, p.line), StrokeKind::Inside);
-                            icon(ui.painter(), "upload", Rect::from_center_size(pos2(r.min.x + 34.0, r.center().y), vec2(22.0, 22.0)), p.muted);
-                            ui.painter().text(pos2(r.min.x + 58.0, r.center().y), Align2::LEFT_CENTER, "or drop a TXT, CSV or KML file here", FontId::new(14.0, FontFamily::Proportional), p.muted);
-                        }
-                    });
-                    section(ui, "Recent files", p);
-                    if self.recent.is_empty() {
-                        ui.label(RichText::new("Files you open will appear here.").color(p.muted));
-                    }
-                    let mut pick = None;
-                    for n in &self.recent {
-                        let (r, resp) = ui.allocate_exact_size(vec2(cw, 52.0), Sense::click());
+        let full = ui.available_rect_before_wrap();
+        let (tab, _) = ui.allocate_exact_size(vec2(full.width(), 46.0), Sense::hover());
+        ui.painter().rect_filled(tab, 0.0, p.panel);
+        ui.painter().text(tab.center(), Align2::CENTER_CENTER, "Recent", FontId::new(16.0, bold()), p.accent);
+        ui.painter().rect_filled(Rect::from_center_size(tab.center_bottom() - vec2(0.0, 2.0), vec2(90.0, 3.0)), 1.0, p.accent);
+        if self.recent.is_empty() {
+            let c = ui.available_rect_before_wrap().center();
+            icon(ui.painter(), "page", Rect::from_center_size(c - vec2(0.0, 40.0), vec2(72.0, 72.0)), p.line);
+            ui.painter().text(c + vec2(0.0, 20.0), Align2::CENTER_CENTER, "No recent files", FontId::new(17.0, bold()), p.muted);
+            ui.painter().text(c + vec2(0.0, 46.0), Align2::CENTER_CENTER, "Tap + to open a file", FontId::new(14.0, FontFamily::Proportional), p.muted);
+        } else {
+            let speed = self.speed;
+            let mut pick = None;
+            scroll(ui, "home", speed, |ui| {
+                let cw = (ui.available_width() - 24.0).min(760.0);
+                let x = (ui.available_width() - cw) / 2.0;
+                ui.add_space(8.0);
+                for n in &self.recent {
+                    ui.horizontal(|ui| {
+                        ui.add_space((x - 8.0).max(0.0));
+                        let (r, resp) = ui.allocate_exact_size(vec2(cw, 58.0), Sense::click());
                         let pa = ui.painter_at(r);
                         pa.rect(r, 12.0, p.card, Stroke::new(1.0, if resp.hovered() { p.accent } else { p.line }), StrokeKind::Inside);
-                        icon(&pa, "page", Rect::from_center_size(pos2(r.min.x + 26.0, r.center().y), vec2(22.0, 22.0)), p.accent);
-                        pa.text(pos2(r.min.x + 50.0, r.center().y), Align2::LEFT_CENTER, n, FontId::new(15.0, FontFamily::Proportional), p.text);
+                        icon(&pa, "page", Rect::from_center_size(pos2(r.min.x + 28.0, r.center().y), vec2(24.0, 24.0)), p.accent);
+                        pa.text(pos2(r.min.x + 54.0, r.center().y), Align2::LEFT_CENTER, rtl(n), FontId::new(15.0, FontFamily::Proportional), p.text);
                         if resp.clicked() {
                             pick = Some(n.clone());
                         }
-                    }
-                    if let Some(n) = pick {
-                        crate::read_path(&recent_dir().join(n));
-                    }
-                    ui.add_space(30.0);
-                });
+                    });
+                }
+                ui.add_space(96.0);
             });
-            boost(ui);
-        });
+            if let Some(n) = pick {
+                crate::read_path(&recent_dir().join(n));
+            }
+        }
+        let fab = Rect::from_center_size(full.right_bottom() - vec2(48.0, 48.0), vec2(60.0, 60.0));
+        let resp = ui.interact(fab, Id::new("fab"), Sense::click()).on_hover_text("Open file");
+        ui.painter().circle_filled(fab.center(), 30.0, p.accent);
+        for d in [vec2(12.0, 0.0), vec2(0.0, 12.0)] {
+            ui.painter().line_segment([fab.center() - d, fab.center() + d], Stroke::new(3.0, p.on));
+        }
+        if resp.clicked() {
+            crate::pick_file();
+        }
     }
 
     fn settings(&mut self, ui: &mut Ui, p: Pal) {
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        let speed = self.speed;
+        scroll(ui, "settings", speed, |ui| {
             let w = ui.available_width();
             let cw = (w - 32.0).min(640.0);
             ui.horizontal_top(|ui| {
@@ -535,6 +592,28 @@ impl App {
                                 if resp.clicked() && !on {
                                     self.dark = dark;
                                     save_cfg(self.dark, &self.crs);
+                                }
+                            }
+                        });
+                    });
+                    section(ui, "Plan background", p);
+                    card(p).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            for (i, t) in ["Theme", "Black", "White"].into_iter().enumerate() {
+                                if ui.selectable_value(&mut self.back, i, t).clicked() {
+                                    cfg_set("back", i);
+                                }
+                            }
+                        });
+                    });
+                    section(ui, "Scroll speed", p);
+                    card(p).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            for v in [1.0f32, 2.0, 3.0, 4.0] {
+                                if ui.selectable_value(&mut self.speed, v, format!("{v}x")).clicked() {
+                                    cfg_set("speed", v);
                                 }
                             }
                         });
@@ -575,12 +654,12 @@ impl App {
                     ui.add_space(30.0);
                 });
             });
-            boost(ui);
         });
     }
 
     fn about(&mut self, ui: &mut Ui, p: Pal) {
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        let speed = self.speed;
+        scroll(ui, "about", speed, |ui| {
             let w = ui.available_width();
             let cw = (w - 32.0).min(700.0);
             ui.horizontal_top(|ui| {
@@ -593,7 +672,8 @@ impl App {
                         logo(ui.painter(), r);
                         ui.label(RichText::new("GeoPoints").font(FontId::new(24.0, bold())));
                         ui.label(RichText::new(format!("Version {VERSION}")).color(p.muted));
-                        ui.label(RichText::new("Plot survey points from TXT, CSV or KML files on a plan.").color(p.muted));
+                        ui.label(RichText::new("Plot survey points on a plan from a simple text, CSV or KML file.").color(p.muted));
+                        ui.label(RichText::new("Pick your coordinate system once in Settings. Points are normalized to WGS84 (EPSG:4326).").size(13.0).color(p.muted));
                     });
                     section(ui, "Credits", p);
                     card(p).show(ui, |ui| {
@@ -617,7 +697,6 @@ impl App {
                     ui.add_space(30.0);
                 });
             });
-            boost(ui);
         });
     }
 
@@ -635,7 +714,8 @@ impl App {
                 ui.add(egui::Label::new(RichText::new(name).color(p.muted)).truncate());
             });
             ui.add_space(4.0);
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            let speed = self.speed;
+            scroll(ui, "review", speed, |ui| {
                 if let Some((_, text)) = &mut self.draft {
                     // Very large text would stall the editor on every frame.
                     if text.len() <= 300_000 {
@@ -643,11 +723,10 @@ impl App {
                     } else {
                         ui.label("File is too large to edit here. Showing the first 200 lines.");
                         for l in text.lines().take(200) {
-                            ui.label(l);
+                            ui.label(rtl(l));
                         }
                     }
                 }
-                boost(ui);
             });
         });
         if go {
@@ -673,7 +752,7 @@ impl App {
                     None => "set source CRS in Settings".into(),
                 };
                 egui::ScrollArea::vertical().max_height(max_h).show(ui, |ui| {
-                    for (k, v) in [("Easting", pt.e.to_string()), ("Northing", pt.n.to_string()), ("Elevation", pt.z.to_string()), ("Description", if pt.d.is_empty() { "-".into() } else { pt.d.clone() }), ("WGS84", wg)] {
+                    for (k, v) in [("Easting", pt.e.to_string()), ("Northing", pt.n.to_string()), ("Elevation", pt.z.to_string()), ("Description", if pt.d.is_empty() { "-".into() } else { rtl(&pt.d) }), ("WGS84", wg)] {
                         ui.horizontal_top(|ui| {
                             ui.allocate_ui_with_layout(vec2(84.0, 16.0), Layout::left_to_right(Align::Min), |ui| {
                                 ui.set_min_width(84.0);
@@ -733,6 +812,11 @@ impl App {
         let (resp, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
         let rect = resp.rect;
         self.rect = rect;
+        let p = match self.back {
+            1 => Pal { canvas: Color32::BLACK, ..pal(true) },
+            2 => Pal { canvas: Color32::WHITE, ..pal(false) },
+            _ => p,
+        };
         painter.rect_filled(rect, 0.0, p.canvas);
         if self.fit {
             self.fit_to(rect);
@@ -791,6 +875,21 @@ impl App {
         let (cx, cy, sc) = (self.cx, self.cy, self.sc);
         let c = rect.center();
         let tx = |e: f64, n: f64| pos2(c.x + ((e - cx) * sc) as f32, c.y - ((n - cy) * sc) as f32);
+        // map
+        let mut p = p;
+        let src = if d.geo { None } else { self.proj.as_ref() };
+        let degrees = d.bbox.0.abs().max(d.bbox.1.abs()) <= 180.0 && d.bbox.2.abs().max(d.bbox.3.abs()) <= 90.0;
+        if self.layer > 0 && (src.is_some() || degrees) {
+            let to_plan = |q: Pos2| (cx + (q.x - c.x) as f64 / sc, cy - (q.y - c.y) as f64 / sc);
+            self.tiles.draw(&painter, rect, self.layer, src, &self.wgs, to_plan, tx);
+            // Tiles are light, so draw on them with dark ink.
+            p = pal(false);
+            let credit = if self.layer == 1 { "\u{a9} OpenStreetMap contributors" } else { "\u{a9} OpenStreetMap, SRTM | OpenTopoMap (CC-BY-SA)" };
+            let g = painter.layout_no_wrap(credit.into(), FontId::new(10.0, FontFamily::Proportional), p.text);
+            let at = rect.left_top() + vec2(4.0, 4.0);
+            painter.rect_filled(Rect::from_min_size(at, g.size()).expand(2.0), 3.0, Color32::from_white_alpha(220));
+            painter.galley(at, g, p.text);
+        }
         // grid
         if self.o.grid {
             let want = STEPS[self.o.step].1;
@@ -894,7 +993,7 @@ impl App {
                 let cells: Vec<(i32, i32)> = ((at.x / 8.0) as i32..=((at.x + width) / 8.0) as i32).flat_map(|x| (((at.y - size) / 8.0) as i32..=(at.y / 8.0) as i32).map(move |y| (x, y))).collect();
                 if cells.iter().all(|c| !used.contains(c)) {
                     used.extend(cells);
-                    painter.text(at, Align2::LEFT_BOTTOM, t, font.clone(), p.text);
+                    painter.text(at, Align2::LEFT_BOTTOM, rtl(&t), font.clone(), p.text);
                     labels += 1;
                 }
             }
@@ -937,10 +1036,10 @@ impl App {
                 }
                 return;
             }
-            let sz = ((ui.available_width() - 30.0) / 8.0).min(40.0);
+            let sz = ((ui.available_width() - 30.0) / 9.0).min(40.0);
             ui.spacing_mut().item_spacing.x = 3.0;
             ui.horizontal_centered(|ui| {
-                ui.add_space(((ui.available_width() - 8.0 * sz - 21.0) / 2.0).max(0.0));
+                ui.add_space(((ui.available_width() - 9.0 * sz - 24.0) / 2.0).max(0.0));
                 if icon_btn(ui, "drag-hand-gesture", sz, self.mode == Mode::Pan, p).on_hover_text("Pan (P)").clicked() {
                     self.mode = Mode::Pan;
                 }
@@ -955,6 +1054,16 @@ impl App {
                 }
                 if icon_btn(ui, "expand", sz, false, p).on_hover_text("Zoom extents (E / Home)").clicked() {
                     self.fit = true;
+                }
+                if icon_btn(ui, "map", sz, self.layer > 0, p).on_hover_text("Map").clicked() {
+                    self.layer = (self.layer + 1) % map::LAYERS.len();
+                    cfg_set("map", self.layer);
+                    let ready = self.data.as_ref().is_some_and(|d| d.geo || self.proj.is_some() || (d.bbox.0.abs().max(d.bbox.1.abs()) <= 180.0 && d.bbox.2.abs().max(d.bbox.3.abs()) <= 90.0));
+                    if self.layer > 0 && !ready {
+                        self.toast(ui.ctx(), "Choose your source CRS in Settings to see the map.", true);
+                    } else {
+                        self.toast(ui.ctx(), format!("Map: {}", map::LAYERS[self.layer]), false);
+                    }
                 }
                 if icon_btn(ui, "view-grid", sz, self.o.grid, p).on_hover_text("Grid (G)").clicked() {
                     self.o.grid = !self.o.grid;
@@ -1024,10 +1133,8 @@ impl App {
                 if self.data.is_some() {
                     items.push((Page::Plan, "map-pin", "Plan view"));
                 }
-                if self.draft.is_some() {
-                    items.push((Page::Review, "list", "Points review"));
-                }
                 items.push((Page::Settings, "settings", "Settings"));
+                items.push((Page::About, "info-circle", "About"));
                 for (pg, ic, t) in items {
                     let on = self.page == pg;
                     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::click());

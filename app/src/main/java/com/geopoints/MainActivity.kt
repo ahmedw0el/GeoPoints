@@ -20,6 +20,8 @@ class MainActivity : NativeActivity() {
         }
     }
 
+    private val tiles = java.util.concurrent.Executors.newFixedThreadPool(2)
+
     external fun nativeFile(name: String, data: ByteArray)
     external fun nativeBack(): Boolean
     external fun nativeInsets(l: Int, t: Int, r: Int, b: Int)
@@ -87,6 +89,25 @@ class MainActivity : NativeActivity() {
             } catch (_: Throwable) {
             }
         }.start()
+    }
+
+    @Suppress("unused")
+    fun fetchTile(url: String, path: String) {
+        tiles.execute {
+            try {
+                val c = java.net.URL(url).openConnection() as java.net.HttpURLConnection
+                c.setRequestProperty("User-Agent", "GeoPoints/0.9 (com.geopoints)")
+                c.connectTimeout = 10000
+                c.readTimeout = 10000
+                if (c.responseCode == 200) {
+                    val part = java.io.File("$path.part")
+                    c.inputStream.use { i -> part.outputStream().use { i.copyTo(it) } }
+                    part.renameTo(java.io.File(path))
+                }
+                c.disconnect()
+            } catch (_: Throwable) {
+            }
+        }
     }
 
     @Suppress("unused")
