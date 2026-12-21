@@ -12,6 +12,14 @@ import android.view.WindowInsets
 import android.view.WindowInsetsController
 
 class MainActivity : NativeActivity() {
+    companion object {
+        init {
+            // NativeActivity loads the library with dlopen; JNI lookup for the external funs below
+            // only works once the class loader knows the library too.
+            System.loadLibrary("geopoints")
+        }
+    }
+
     external fun nativeFile(name: String, data: ByteArray)
     external fun nativeBack(): Boolean
     external fun nativeInsets(l: Int, t: Int, r: Int, b: Int)
@@ -36,7 +44,10 @@ class MainActivity : NativeActivity() {
                 @Suppress("DEPRECATION")
                 ins.systemWindowInsets
             }
-            nativeInsets(i.left, i.top, i.right, i.bottom)
+            try {
+                nativeInsets(i.left, i.top, i.right, i.bottom)
+            } catch (_: Throwable) {
+            }
             ins
         }
         window.decorView.requestApplyInsets()
@@ -73,7 +84,7 @@ class MainActivity : NativeActivity() {
                 }
                 val bytes = contentResolver.openInputStream(uri)!!.use { it.readBytes() }
                 nativeFile(name ?: uri.lastPathSegment ?: "points.txt", bytes)
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
             }
         }.start()
     }
@@ -112,6 +123,7 @@ class MainActivity : NativeActivity() {
 
     @Deprecated("simple")
     override fun onBackPressed() {
-        if (!nativeBack()) super.onBackPressed()
+        val handled = try { nativeBack() } catch (_: Throwable) { false }
+        if (!handled) super.onBackPressed()
     }
 }

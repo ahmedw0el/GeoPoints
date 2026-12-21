@@ -169,6 +169,9 @@ const STYLES: [&str; 3] = ["Lines", "Dots", "Crosses"];
 const MARKS: [f32; 4] = [3.0, 4.0, 6.0, 8.0];
 
 const LOG: &[(&str, &str, &[&str])] = &[
+    ("v0.7.1", "Startup fix", &[
+        "FIXED: the app closed right after the splash screen. Android could not find the Rust functions the app calls (system bar sizes, file picker). The library is now registered with Android at launch, and every call into it is guarded so a failure can no longer close the app.",
+        "This same problem was behind files not loading in v0.6."]),
     ("v0.7", "Android fixes", &[
         "FIXED: files could not be added. The app was calling the file picker on the wrong Android object, so nothing happened. It now calls the real activity and shows an error message if the picker cannot open.",
         "NEW: Open with. Tap a TXT, CSV or KML file in any file manager (or use Share) and choose GeoPoints to load it directly.",
