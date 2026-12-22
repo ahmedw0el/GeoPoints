@@ -102,14 +102,17 @@ fn apply_theme(ctx: &Context, dark: bool, p: Pal) {
 }
 
 fn icon(pt: &egui::Painter, name: &str, r: Rect, col: Color32) {
-    if let Some((_, ls)) = icons::ICONS.iter().find(|(n, _)| *n == name) {
-        let s = r.width().min(r.height()) / 24.0;
-        let o = r.center() - vec2(12.0 * s, 12.0 * s);
-        let st = Stroke::new((1.5 * s).max(1.1), col);
-        for l in ls.iter() {
-            pt.add(Shape::line(l.chunks_exact(2).map(|c| pos2(o.x + c[0] * s, o.y + c[1] * s)).collect(), st));
-        }
-    }
+    let Some((_, a)) = icons::ICONS.iter().find(|(n, _)| *n == name) else { return };
+    let ctx = pt.ctx();
+    let id = Id::new(("sym", name));
+    let tex = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)).unwrap_or_else(|| {
+        let img = egui::ColorImage::new([96, 96], a.iter().map(|&v| Color32::from_white_alpha(v)).collect());
+        let t = ctx.load_texture(name.to_string(), img, Default::default());
+        ctx.data_mut(|d| d.insert_temp(id, t.clone()));
+        t
+    });
+    let side = r.width().min(r.height()) * 1.1;
+    pt.image(tex.id(), Rect::from_center_size(r.center(), vec2(side, side)), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), col);
 }
 
 fn icon_btn(ui: &mut Ui, name: &str, size: f32, active: bool, p: Pal) -> egui::Response {
@@ -361,15 +364,66 @@ fn file_row(ui: &mut Ui, name: &str, folder: bool, p: Pal) -> bool {
     let r = area.shrink2(vec2(12.0, 0.0));
     let pt = ui.painter_at(r);
     pt.rect(r, 12.0, p.card, Stroke::new(1.0, p.line), StrokeKind::Inside);
-    icon(&pt, if folder { "list" } else { "page" }, Rect::from_center_size(pos2(r.min.x + 26.0, r.center().y), vec2(22.0, 22.0)), if folder { p.muted } else { p.accent });
+    icon(&pt, if folder { "folder" } else { "page" }, Rect::from_center_size(pos2(r.min.x + 26.0, r.center().y), vec2(22.0, 22.0)), if folder { p.muted } else { p.accent });
     let label = if folder { format!("{name}/") } else { name.to_string() };
     pt.text(pos2(r.min.x + 50.0, r.center().y), Align2::LEFT_CENTER, rtl(&label), FontId::new(15.0, FontFamily::Proportional), p.text);
     resp.clicked()
 }
 
+#[derive(Clone, Copy)]
+enum Act {
+    Open,
+    Edit,
+    Delete,
+    Share,
+}
+
+/// MD3 list item with an overflow menu.
+fn list_item(ui: &mut Ui, ic: &str, name: &str, p: Pal) -> Option<Act> {
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 72.0), Sense::click());
+    let pt = ui.painter_at(r);
+    if resp.hovered() {
+        pt.rect_filled(r, 0.0, p.card);
+    }
+    pt.circle_filled(pos2(r.min.x + 36.0, r.center().y), 20.0, p.card);
+    icon(&pt, ic, Rect::from_center_size(pos2(r.min.x + 36.0, r.center().y), vec2(22.0, 22.0)), p.accent);
+    let text = pt.with_clip_rect(r.with_max_x(r.max.x - 56.0));
+    let kind = format!("{} file", name.rsplit('.').next().unwrap_or("").to_uppercase());
+    text.text(pos2(r.min.x + 72.0, r.center().y - 10.0), Align2::LEFT_CENTER, rtl(name), FontId::new(16.0, FontFamily::Proportional), p.text);
+    text.text(pos2(r.min.x + 72.0, r.center().y + 12.0), Align2::LEFT_CENTER, kind, FontId::new(13.0, FontFamily::Proportional), p.muted);
+    pt.line_segment([pos2(r.min.x + 72.0, r.max.y - 0.5), pos2(r.max.x, r.max.y - 0.5)], Stroke::new(1.0, p.line));
+    let more = Rect::from_center_size(pos2(r.max.x - 28.0, r.center().y), vec2(48.0, 48.0));
+    let menu = ui.interact(more, resp.id.with("more"), Sense::click());
+    icon(ui.painter(), "more", more.shrink(13.0), p.muted);
+    let mut out = resp.clicked().then_some(Act::Open);
+    egui::Popup::menu(&menu).show(|ui| {
+        ui.set_min_width(160.0);
+        for (ic, label, a) in [("edit", "Edit", Act::Edit), ("delete", "Delete", Act::Delete), ("share", "Share", Act::Share)] {
+            let (r, resp) = ui.allocate_exact_size(vec2(160.0, 48.0), Sense::click());
+            if resp.hovered() {
+                ui.painter().rect_filled(r, 8.0, p.bg);
+            }
+            icon(ui.painter(), ic, Rect::from_center_size(pos2(r.min.x + 24.0, r.center().y), vec2(20.0, 20.0)), p.text);
+            ui.painter().text(pos2(r.min.x + 48.0, r.center().y), Align2::LEFT_CENTER, label, FontId::new(15.0, FontFamily::Proportional), p.text);
+            if resp.clicked() {
+                out = Some(a);
+                ui.close();
+            }
+        }
+    });
+    out
+}
+
 const MARKS: [f32; 4] = [3.0, 4.0, 6.0, 8.0];
 
 const LOG: &[(&str, &str, &[&str])] = &[
+    ("v0.17", "Recent list, file menu and new icons", &[
+        "The top bar on Home shows Recent on the left, without the logo and app name.",
+        "The + button is now a Material 3 Expressive floating action button.",
+        "Icons are Material Symbols Rounded, filled on the selected tab.",
+        "Recent files are a list view.",
+        "Each file has a menu with Edit, Delete and Share, in Recent and in File.",
+    ]),
     ("v0.16", "Refresh rate, new files and fixes", &[
         "Uses the screen's highest refresh rate (90, 120 Hz and above).",
         "The + button creates a new text file to type points in. Name it and tap Save: it goes to Documents/GeoPoints.",
@@ -525,7 +579,9 @@ pub struct App {
     hue: f32,
     amoled: bool,
     confirm: bool,
-    saved_as: Option<String>,
+    saved_as: Option<std::path::PathBuf>,
+    /// File awaiting delete confirmation, and whether it is a recent copy.
+    doomed: Option<(std::path::PathBuf, bool)>,
     /// Time of the first frame.
     splash: Option<f64>,
     dir: std::path::PathBuf,
@@ -568,7 +624,7 @@ impl App {
         let _ = CTX.set(cc.egui_ctx.clone());
         let (dark, crs) = load_cfg();
         let mut a = App {
-            page: Page::Home, tm: cfg_num("mode", if std::fs::read_to_string(crate::cfg_path()).unwrap_or_default().contains("theme=light") { 1.0 } else { 0.0 }) as usize % 3, col: cfg_num("color", 0.0) as usize % 7, hue: cfg_num("hue", 0.55), amoled: cfg_num("amoled", 0.0) > 0.5, confirm: false, saved_as: None, splash: None, dir: crate::files_root(), files: None, dark, applied: None, crs: "auto".into(), crs_sel: "auto".into(), custom: String::new(),
+            page: Page::Home, tm: cfg_num("mode", if std::fs::read_to_string(crate::cfg_path()).unwrap_or_default().contains("theme=light") { 1.0 } else { 0.0 }) as usize % 3, col: cfg_num("color", 0.0) as usize % 7, hue: cfg_num("hue", 0.55), amoled: cfg_num("amoled", 0.0) > 0.5, confirm: false, saved_as: None, doomed: None, splash: None, dir: crate::files_root(), files: None, dark, applied: None, crs: "auto".into(), crs_sel: "auto".into(), custom: String::new(),
             proj: None, wgs: wgs84(), proj_err: None, data: None, sel: None, sel_wgs: None, cx: 0.0, cy: 0.0, sc: 1.0, fit: false,
             mode: Mode::Pan, wstart: None, show_opts: false, rect: Rect::ZERO, toast: None, draft: None, recent: recent_list(), bar: true, order: [Order::Auto, Order::Penzd, Order::Pnezd][cfg_num("order", 0.0) as usize % 3], preview: None, back: cfg_num("back", 0.0) as usize % 3, layer: cfg_num("map", 0.0) as usize % 3, tiles: Default::default(), ins: (0.0, 0.0, 0.0, 0.0),
             o: Opts { line: false, labels: false, desc: false, elev: false, grid: true, axis: true, scale: true, north: true, step: 0, style: 0, marker: 1 },
@@ -701,7 +757,7 @@ impl App {
 
     fn header(&mut self, ui: &mut Ui, p: Pal) {
         let title = match self.page {
-            Page::Home => "GeoPoints".to_string(),
+            Page::Home => "Recent".to_string(),
             Page::Plan => self.data.as_ref().map_or("Plan view".into(), |d| d.name.clone()),
             Page::Settings => "Settings".into(),
             Page::About => "About".into(),
@@ -714,13 +770,7 @@ impl App {
             .frame(Frame::new().fill(p.panel).stroke(Stroke::new(1.0, p.line)).inner_margin(Margin { left: (8.0 + il).min(120.0) as i8, right: (8.0 + ir).min(120.0) as i8, top: it.min(120.0) as i8, bottom: 0 }))
             .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
-                    if self.page == Page::Home {
-                        let bar = ui.max_rect();
-                        let g = ui.painter().layout_no_wrap("GeoPoints".into(), FontId::new(19.0, bold()), p.text);
-                        let x = bar.center().x - (g.size().x + 40.0) / 2.0;
-                        logo(ui.painter(), Rect::from_min_size(pos2(x, bar.center().y - 16.0), vec2(32.0, 32.0)));
-                        ui.painter().galley(pos2(x + 40.0, bar.center().y - g.size().y / 2.0), g, p.text);
-                    } else if self.page == Page::Plan {
+                    if self.page == Page::Plan {
                         let w = (ui.available_width() - 8.0).max(40.0);
                         let (r, resp) = ui.allocate_exact_size(vec2(w, 40.0), Sense::click());
                         let g = ui.painter().layout(rtl(&title), FontId::new(16.0, bold()), p.text, f32::INFINITY);
@@ -735,10 +785,7 @@ impl App {
                     } else {
                         if self.page == Page::File && self.dir != crate::files_root() {
                             let (r, resp) = ui.allocate_exact_size(vec2(44.0, 44.0), Sense::click());
-                            let c = r.center();
-                            let st = Stroke::new(2.5, p.text);
-                            ui.painter().line_segment([c + vec2(4.0, -8.0), c + vec2(-4.0, 0.0)], st);
-                            ui.painter().line_segment([c + vec2(-4.0, 0.0), c + vec2(4.0, 8.0)], st);
+                            icon(ui.painter(), "back", r.shrink(10.0), p.text);
                             if resp.on_hover_text("Back").clicked() {
                                 self.dir.pop();
                                 self.files = None;
@@ -786,16 +833,19 @@ impl App {
             name.push_str(".txt");
         }
         let dir = crate::files_root().join("Documents/GeoPoints");
-        let path = dir.join(&name);
-        if path.exists() && self.saved_as.as_deref() != Some(name.as_str()) {
+        let own = self.saved_as.clone().filter(|p| p.file_name().is_some_and(|n| n == name.as_str()));
+        let path = own.clone().unwrap_or_else(|| dir.join(&name));
+        if own.is_none() && path.exists() {
             self.toast(ctx, "A file with that name exists. Choose another name.", true);
             return;
         }
-        match std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, text)) {
+        match std::fs::create_dir_all(path.parent().unwrap_or(&dir)).and_then(|_| std::fs::write(&path, &text)) {
             Ok(()) => {
-                self.saved_as = Some(name.clone());
+                self.saved_as = Some(path.clone());
+                let _ = recent_add(&name, &text);
+                self.recent = recent_list();
                 self.files = None;
-                self.toast(ctx, format!("Saved to Documents/GeoPoints/{name}"), false);
+                self.toast(ctx, format!("Saved to {}", path.display()), false);
                 if let Some(d) = &mut self.draft {
                     d.0 = name;
                 }
@@ -837,10 +887,6 @@ impl App {
 
     fn home(&mut self, ui: &mut Ui, p: Pal) {
         let full = ui.available_rect_before_wrap();
-        let (tab, _) = ui.allocate_exact_size(vec2(full.width(), 46.0), Sense::hover());
-        ui.painter().rect_filled(tab, 0.0, p.panel);
-        ui.painter().text(tab.center(), Align2::CENTER_CENTER, "Recent", FontId::new(16.0, bold()), p.accent);
-        ui.painter().rect_filled(Rect::from_center_size(tab.center_bottom() - vec2(0.0, 2.0), vec2(90.0, 3.0)), 1.0, p.accent);
         if self.recent.is_empty() {
             let c = ui.available_rect_before_wrap().center();
             icon(ui.painter(), "page", Rect::from_center_size(c - vec2(0.0, 40.0), vec2(72.0, 72.0)), p.line);
@@ -849,37 +895,25 @@ impl App {
         } else {
             let mut pick = None;
             scroll(ui, "home", |ui| {
-                let cw = (ui.available_width() - 24.0).min(760.0);
-                let x = (ui.available_width() - cw) / 2.0;
-                ui.add_space(8.0);
                 for n in &self.recent {
-                    ui.horizontal(|ui| {
-                        ui.add_space((x - 8.0).max(0.0));
-                        let (r, resp) = ui.allocate_exact_size(vec2(cw, 58.0), Sense::click());
-                        let pa = ui.painter_at(r);
-                        pa.rect(r, 12.0, p.card, Stroke::new(1.0, if resp.hovered() { p.accent } else { p.line }), StrokeKind::Inside);
-                        icon(&pa, "page", Rect::from_center_size(pos2(r.min.x + 28.0, r.center().y), vec2(24.0, 24.0)), p.accent);
-                        pa.text(pos2(r.min.x + 54.0, r.center().y), Align2::LEFT_CENTER, rtl(n), FontId::new(15.0, FontFamily::Proportional), p.text);
-                        if resp.clicked() {
-                            pick = Some(n.clone());
-                        }
-                    });
+                    if let Some(a) = list_item(ui, "page", n, p) {
+                        pick = Some((a, n.clone()));
+                    }
                 }
-                ui.add_space(96.0);
+                ui.add_space(112.0);
             });
-            if let Some(n) = pick {
-                crate::read_path(&recent_dir().join(n));
+            if let Some((a, n)) = pick {
+                self.file_action(ui.ctx(), a, recent_dir().join(n), true);
             }
         }
-        let fab = Rect::from_center_size(full.right_bottom() - vec2(48.0, 48.0), vec2(60.0, 60.0));
+        let fab = Rect::from_center_size(full.right_bottom() - vec2(56.0, 56.0), vec2(80.0, 80.0));
         let resp = ui.interact(fab, Id::new("fab"), Sense::click()).on_hover_text("New file");
-        ui.painter().circle_filled(fab.center(), 30.0, p.accent);
-        for d in [vec2(12.0, 0.0), vec2(0.0, 12.0)] {
-            ui.painter().line_segment([fab.center() - d, fab.center() + d], Stroke::new(3.0, p.on));
-        }
+        ui.painter().rect_filled(fab, if resp.is_pointer_button_down_on() { 28.0 } else { 20.0 }, p.accent);
+        icon(ui.painter(), "add", fab.shrink(24.0), p.on);
         if resp.clicked() {
             self.new_file();
         }
+        self.confirm_delete(ui.ctx(), p);
     }
 
     fn settings(&mut self, ui: &mut Ui, p: Pal) {
@@ -1030,25 +1064,84 @@ impl App {
             let dir = &self.dir;
             let list = self.files.get_or_insert_with(|| list_dir(dir));
             let mut tap = None;
+            let mut act = None;
             scroll(ui, "files", |ui| {
                 for (n, folder) in list.iter() {
-                    if file_row(ui, n, *folder, p) {
-                        tap = Some((n.clone(), *folder));
+                    if *folder {
+                        if file_row(ui, n, true, p) {
+                            tap = Some(n.clone());
+                        }
+                    } else if let Some(a) = list_item(ui, "page", n, p) {
+                        act = Some((a, n.clone()));
                     }
                 }
                 if list.is_empty() {
                     ui.label("No folders or point files here.");
                 }
             });
-            if let Some((n, folder)) = tap {
-                if !folder {
-                    crate::read_path(&self.dir.join(n));
-                    return;
-                }
+            if let Some(n) = tap {
                 self.dir.push(n);
                 self.files = None;
             }
+            if let Some((a, n)) = act {
+                let path = self.dir.join(n);
+                self.file_action(ui.ctx(), a, path, false);
+            }
         }
+        self.confirm_delete(ui.ctx(), p);
+    }
+
+    fn file_action(&mut self, ctx: &Context, a: Act, path: std::path::PathBuf, recent: bool) {
+        match a {
+            Act::Open => crate::read_path(&path),
+            Act::Share => crate::share(&path),
+            Act::Delete => self.doomed = Some((path, recent)),
+            Act::Edit => match std::fs::read(&path) {
+                Ok(bytes) => {
+                    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    let text = crate::text::decode(&bytes);
+                    // Save writes back to the phone file; a recent copy only if the saved file still matches it.
+                    let saved = crate::files_root().join("Documents/GeoPoints").join(&name);
+                    self.saved_as = if !recent {
+                        Some(path)
+                    } else {
+                        std::fs::read(&saved).is_ok_and(|b| b == bytes).then_some(saved)
+                    };
+                    crate::edit_text(crate::EDIT_FILE, &name, &text, false, self.dark);
+                    self.draft = Some((name, text));
+                    self.preview = None;
+                    self.page = Page::Review;
+                }
+                Err(e) => self.toast(ctx, format!("Could not open: {e}"), true),
+            },
+        }
+        ctx.request_repaint();
+    }
+
+    fn confirm_delete(&mut self, ctx: &Context, _p: Pal) {
+        let Some((path, recent)) = self.doomed.clone() else { return };
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let note = if recent { "Removes it from Recent. The file on your phone is kept." } else { "Deletes it from your phone. This cannot be undone." };
+        egui::Window::new("Delete file?").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
+            ui.label(rtl(&name));
+            ui.label(note);
+            ui.horizontal(|ui| {
+                if ui.button("Cancel").clicked() {
+                    self.doomed = None;
+                }
+                if ui.button("Delete").clicked() {
+                    self.doomed = None;
+                    if let Err(e) = std::fs::remove_file(&path) {
+                        self.toast(ui.ctx(), format!("Could not delete: {e}"), true);
+                    } else if recent {
+                        let rest: Vec<String> = recent_list().into_iter().filter(|n| *n != name).collect();
+                        let _ = std::fs::write(recent_dir().join(".index"), rest.join("\n"));
+                        self.recent = recent_list();
+                    }
+                    self.files = None;
+                }
+            });
+        });
     }
 
     fn nav(&mut self, ui: &mut Ui, p: Pal) {
@@ -1070,7 +1163,8 @@ impl App {
                 if on {
                     ui.painter().rect_filled(Rect::from_center_size(at, vec2(32.0 + 32.0 * grow, 32.0)), 16.0, p.bg.lerp_to_gamma(p.accent, 0.3));
                 }
-                icon(ui.painter(), ic, Rect::from_center_size(at, vec2(22.0, 22.0)), if on { p.text } else { p.muted });
+                let filled = format!("{ic}-fill");
+                icon(ui.painter(), if on { &filled } else { ic }, Rect::from_center_size(at, vec2(22.0, 22.0)), if on { p.text } else { p.muted });
                 ui.painter().text(at + vec2(0.0, 30.0), Align2::CENTER_CENTER, t, FontId::new(12.5, if on { bold() } else { FontFamily::Proportional }), if on { p.text } else { p.muted });
                 if resp.clicked() {
                     self.page = pg;
@@ -1101,7 +1195,7 @@ impl App {
                     section(ui, "Credits", p);
                     card(p).show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.label(RichText::new("100% Rust: egui for the interface, proj4rs for projections. Typeface: Public Sans. Icons: Iconoir.").color(p.muted));
+                        ui.label(RichText::new("100% Rust: egui for the interface, proj4rs for projections. Typeface: Public Sans. Icons: Material Symbols.").color(p.muted));
                     });
                     section(ui, "What's new", p);
                     for (v, t, items) in LOG {

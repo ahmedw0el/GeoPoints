@@ -81,6 +81,12 @@ pub(crate) fn ask_location() {
     android::get("askLocation");
 }
 
+#[allow(unused_variables)]
+pub(crate) fn share(p: &Path) {
+    #[cfg(target_os = "android")]
+    android::share(&p.to_string_lossy());
+}
+
 pub(crate) fn open_system() {
     #[cfg(target_os = "android")]
     android::get("openSystem");
@@ -207,6 +213,14 @@ pub(crate) mod android {
         }
         // Zero for void methods.
         r.map(|v| v.i().unwrap_or(0)).map_err(|e| e.to_string())
+    }
+
+    pub fn share(path: &str) {
+        let Some(app) = APP.get() else { return };
+        let Ok(vm) = (unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) }) else { return };
+        let Ok(mut env) = vm.attach_current_thread_permanently() else { return };
+        let Ok(s) = env.new_string(path) else { return };
+        let _ = call("share", "(Ljava/lang/String;)V", &[JValue::Object(&s)]);
     }
 
     pub fn get(method: &str) -> Option<i32> {

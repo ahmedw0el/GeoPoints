@@ -119,7 +119,7 @@ class MainActivity : NativeActivity() {
         tiles.execute {
             try {
                 val c = java.net.URL(url).openConnection() as java.net.HttpURLConnection
-                c.setRequestProperty("User-Agent", "GeoPoints/0.16 (com.geopoints)")
+                c.setRequestProperty("User-Agent", "GeoPoints/0.17 (com.geopoints)")
                 c.connectTimeout = 10000
                 c.readTimeout = 10000
                 if (c.responseCode == 200) {
@@ -350,6 +350,17 @@ class MainActivity : NativeActivity() {
         if (locationAllowed()) startLocation()
         // Denied for good: only app settings can grant it now.
         else if (results.isNotEmpty() && !shouldShowRequestPermissionRationale(android.Manifest.permission.ACCESS_COARSE_LOCATION)) openSystem()
+    }
+
+    @Suppress("unused")
+    fun share(path: String) {
+        runOnUiThread {
+            val uri = Uri.Builder().scheme("content").authority("$packageName.share").path(path).build()
+            val send = Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_STREAM, uri)
+            send.clipData = android.content.ClipData.newRawUri("", uri)
+            send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            startActivity(Intent.createChooser(send, "Share file"))
+        }
     }
 
     @Suppress("unused")
