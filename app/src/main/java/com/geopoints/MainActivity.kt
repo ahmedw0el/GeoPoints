@@ -119,7 +119,7 @@ class MainActivity : NativeActivity() {
         tiles.execute {
             try {
                 val c = java.net.URL(url).openConnection() as java.net.HttpURLConnection
-                c.setRequestProperty("User-Agent", "GeoPoints/0.15 (com.geopoints)")
+                c.setRequestProperty("User-Agent", "GeoPoints/0.16 (com.geopoints)")
                 c.connectTimeout = 10000
                 c.readTimeout = 10000
                 if (c.responseCode == 200) {
@@ -173,6 +173,7 @@ class MainActivity : NativeActivity() {
 
             val field = EditText(c).apply {
                 setText(text)
+                if (!single) hint = "One point per line: P,E,N,Z,D"
                 gravity = Gravity.TOP or Gravity.START
                 typeface = Typeface.MONOSPACE
                 textSize = 14f
@@ -307,6 +308,18 @@ class MainActivity : NativeActivity() {
     override fun onResume() {
         super.onResume()
         startLocation()
+        fastestRefresh()
+    }
+
+    /** Ask for the screen's highest refresh rate at the current resolution. */
+    private fun fastestRefresh() {
+        @Suppress("DEPRECATION")
+        val screen = windowManager.defaultDisplay
+        val now = screen.mode
+        val best = screen.supportedModes
+            .filter { it.physicalWidth == now.physicalWidth && it.physicalHeight == now.physicalHeight }
+            .maxByOrNull { it.refreshRate } ?: return
+        window.attributes = window.attributes.apply { preferredDisplayModeId = best.modeId }
     }
 
     override fun onPause() {

@@ -188,7 +188,7 @@ fn scroll(ui: &mut Ui, salt: &str, add: impl FnOnce(&mut Ui)) {
             crate::stop_fling();
             s.flinging = false;
         }
-        if decided && start.zip(s.area).is_some_and(|(p, a)| a.contains(p)) {
+        if decided && start.zip(s.area).is_some_and(|(p, a)| a.contains(p) && ui.ctx().layer_id_at(p).is_none_or(|l| l == ui.layer_id())) {
             // Include the distance travelled before the drag was recognised.
             let first = if s.dragging { delta } else { ui.input(|i| i.pointer.interact_pos().map_or(0.0, |p| p.y - start.map_or(p.y, |o| o.y))) };
             s.offset -= first;
@@ -370,6 +370,15 @@ fn file_row(ui: &mut Ui, name: &str, folder: bool, p: Pal) -> bool {
 const MARKS: [f32; 4] = [3.0, 4.0, 6.0, 8.0];
 
 const LOG: &[(&str, &str, &[&str])] = &[
+    ("v0.16", "Refresh rate, new files and fixes", &[
+        "Uses the screen's highest refresh rate (90, 120 Hz and above).",
+        "The + button creates a new text file to type points in. Name it and tap Save: it goes to Documents/GeoPoints.",
+        "Removed the map from Home, and the Plan view, Points review and Other locations buttons from File.",
+        "File tab has a Back button inside folders.",
+        "Plan view draws a thin line from your location to the selected point.",
+        "FIXED: scrolling the coordinate system list also scrolled Settings.",
+        "FIXED: the splash screen blinked.",
+    ]),
     ("v0.15", "About", &[
         "About now shows: Designed by Eng. Ahmed Wael.",
     ]),
@@ -516,11 +525,9 @@ pub struct App {
     hue: f32,
     amoled: bool,
     confirm: bool,
-    recent_tab: bool,
-    /// Map centre (Web Mercator metres) and pixels per metre.
-    mv: (f64, f64, f64),
-    follow: bool,
-    zoomed: bool,
+    saved_as: Option<String>,
+    /// Time of the first frame.
+    splash: Option<f64>,
     dir: std::path::PathBuf,
     files: Option<Vec<(String, bool)>>,
     dark: bool,
@@ -561,7 +568,7 @@ impl App {
         let _ = CTX.set(cc.egui_ctx.clone());
         let (dark, crs) = load_cfg();
         let mut a = App {
-            page: Page::Home, tm: cfg_num("mode", if std::fs::read_to_string(crate::cfg_path()).unwrap_or_default().contains("theme=light") { 1.0 } else { 0.0 }) as usize % 3, col: cfg_num("color", 0.0) as usize % 7, hue: cfg_num("hue", 0.55), amoled: cfg_num("amoled", 0.0) > 0.5, confirm: false, recent_tab: false, mv: (3_473_000.0, 3_503_000.0, 0.01), follow: true, zoomed: false, dir: crate::files_root(), files: None, dark, applied: None, crs: "auto".into(), crs_sel: "auto".into(), custom: String::new(),
+            page: Page::Home, tm: cfg_num("mode", if std::fs::read_to_string(crate::cfg_path()).unwrap_or_default().contains("theme=light") { 1.0 } else { 0.0 }) as usize % 3, col: cfg_num("color", 0.0) as usize % 7, hue: cfg_num("hue", 0.55), amoled: cfg_num("amoled", 0.0) > 0.5, confirm: false, saved_as: None, splash: None, dir: crate::files_root(), files: None, dark, applied: None, crs: "auto".into(), crs_sel: "auto".into(), custom: String::new(),
             proj: None, wgs: wgs84(), proj_err: None, data: None, sel: None, sel_wgs: None, cx: 0.0, cy: 0.0, sc: 1.0, fit: false,
             mode: Mode::Pan, wstart: None, show_opts: false, rect: Rect::ZERO, toast: None, draft: None, recent: recent_list(), bar: true, order: [Order::Auto, Order::Penzd, Order::Pnezd][cfg_num("order", 0.0) as usize % 3], preview: None, back: cfg_num("back", 0.0) as usize % 3, layer: cfg_num("map", 0.0) as usize % 3, tiles: Default::default(), ins: (0.0, 0.0, 0.0, 0.0),
             o: Opts { line: false, labels: false, desc: false, elev: false, grid: true, axis: true, scale: true, north: true, step: 0, style: 0, marker: 1 },
@@ -614,6 +621,7 @@ impl App {
 
     fn review(&mut self, name: String, bytes: Vec<u8>) {
         self.draft = Some((name, crate::text::decode(&bytes)));
+        self.saved_as = None;
         self.preview = None;
         self.page = Page::Review;
     }
@@ -656,6 +664,14 @@ impl App {
                 if let Some((_, text)) = &mut self.draft {
                     *text = t;
                     self.preview = None;
+                }
+            }
+            Some((crate::EDIT_NAME, t)) => {
+                if let Some((name, _)) = &mut self.draft {
+                    if !t.trim().is_empty() {
+                        *name = t.trim().to_string();
+                        self.preview = None;
+                    }
                 }
             }
             Some((crate::EDIT_CRS, t)) => {
@@ -717,6 +733,18 @@ impl App {
                             self.page = Page::Review;
                         }
                     } else {
+                        if self.page == Page::File && self.dir != crate::files_root() {
+                            let (r, resp) = ui.allocate_exact_size(vec2(44.0, 44.0), Sense::click());
+                            let c = r.center();
+                            let st = Stroke::new(2.5, p.text);
+                            ui.painter().line_segment([c + vec2(4.0, -8.0), c + vec2(-4.0, 0.0)], st);
+                            ui.painter().line_segment([c + vec2(-4.0, 0.0), c + vec2(4.0, 8.0)], st);
+                            if resp.on_hover_text("Back").clicked() {
+                                self.dir.pop();
+                                self.files = None;
+                                ui.ctx().request_repaint();
+                            }
+                        }
                         ui.add(egui::Label::new(RichText::new(rtl(&title)).font(FontId::new(17.0, bold()))).truncate());
                     }
                 });
@@ -736,84 +764,43 @@ impl App {
         }
     }
 
-    fn map_view(&mut self, ui: &mut Ui, p: Pal) {
-        let (resp, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
-        let rect = resp.rect;
-        let c = rect.center();
-        let Ok(Some(merc)) = proj_for("3857") else { return };
-        let fix = *crate::FIX.lock().unwrap();
-        let me = fix.and_then(|(lat, lon, _)| {
-            let mut q = (lon.to_radians(), lat.to_radians());
-            proj4rs::transform::transform(&self.wgs, &merc, &mut q).ok()?;
-            Some(q)
-        });
-        let (mut cx, mut cy, mut sc) = self.mv;
-        if resp.dragged() {
-            let d = resp.drag_delta();
-            cx -= d.x as f64 / sc;
-            cy += d.y as f64 / sc;
-            self.follow = false;
+    fn new_file(&mut self) {
+        let dir = crate::files_root().join("Documents/GeoPoints");
+        let name = (1..).map(|i| format!("points-{i}.txt")).find(|n| !dir.join(n).exists()).unwrap_or_default();
+        self.draft = Some((name, String::new()));
+        self.saved_as = None;
+        self.preview = None;
+        self.page = Page::Review;
+        crate::edit_text(crate::EDIT_FILE, "New file", "", false, self.dark);
+    }
+
+    fn save_draft(&mut self, ctx: &Context) {
+        let Some((name, text)) = self.draft.clone() else { return };
+        if !crate::has_files() {
+            crate::ask_files();
+            self.toast(ctx, "Allow file access, then tap Save again", true);
+            return;
         }
-        if let (true, Some(m)) = (self.follow, me) {
-            (cx, cy) = m;
-            if !self.zoomed {
-                (sc, self.zoomed) = (0.8, true);
+        let mut name = name.trim().replace(['/', '\\'], "-");
+        if !name.contains('.') {
+            name.push_str(".txt");
+        }
+        let dir = crate::files_root().join("Documents/GeoPoints");
+        let path = dir.join(&name);
+        if path.exists() && self.saved_as.as_deref() != Some(name.as_str()) {
+            self.toast(ctx, "A file with that name exists. Choose another name.", true);
+            return;
+        }
+        match std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, text)) {
+            Ok(()) => {
+                self.saved_as = Some(name.clone());
+                self.files = None;
+                self.toast(ctx, format!("Saved to Documents/GeoPoints/{name}"), false);
+                if let Some(d) = &mut self.draft {
+                    d.0 = name;
+                }
             }
-        }
-        let (scroll, pinch) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
-        let mut zoom = pinch as f64 * (scroll as f64 * 0.004).exp();
-        let button = |ui: &mut Ui, k: f32, ic: &str, label: &str| {
-            let b = Rect::from_center_size(rect.right_bottom() - vec2(36.0, 40.0 + k * 56.0), vec2(48.0, 48.0));
-            ui.painter().circle(b.center(), 24.0, p.panel, Stroke::new(1.0, p.line));
-            if ic.is_empty() {
-                ui.painter().text(b.center(), Align2::CENTER_CENTER, label, FontId::new(24.0, bold()), p.text);
-            } else {
-                icon(ui.painter(), ic, b.shrink(12.0), p.accent);
-            }
-            ui.interact(b, Id::new(("mapbtn", k as u8)), Sense::click()).clicked()
-        };
-        let layer = if self.layer == 2 { 2 } else { 1 };
-        let to_screen = |e: f64, n: f64| pos2(c.x + ((e - cx) * sc) as f32, c.y - ((n - cy) * sc) as f32);
-        let to_plan = |q: Pos2| (cx + (q.x - c.x) as f64 / sc, cy - (q.y - c.y) as f64 / sc);
-        self.tiles.draw(&painter, rect, layer, Some(&merc), &self.wgs, to_plan, to_screen);
-        if let (Some((e, n)), Some((_, _, acc))) = (me, fix) {
-            let at = to_screen(e, n);
-            painter.circle_filled(at, (acc as f64 * sc).clamp(14.0, 400.0) as f32, Color32::from_rgba_unmultiplied(37, 99, 235, 45));
-            painter.circle(at, 8.0, Color32::from_rgb(37, 99, 235), Stroke::new(3.0, Color32::WHITE));
-        }
-        let credit = if layer == 1 { "\u{a9} OpenStreetMap contributors" } else { "\u{a9} OpenStreetMap, SRTM | OpenTopoMap (CC-BY-SA)" };
-        painter.text(rect.left_bottom() + vec2(6.0, -6.0), Align2::LEFT_BOTTOM, credit, FontId::new(10.0, FontFamily::Proportional), p.muted);
-        if button(ui, 0.0, "map-pin", "") {
-            self.follow = true;
-            self.zoomed = false;
-            if crate::location_state() != 1 {
-                crate::ask_location();
-            }
-        }
-        if button(ui, 1.0, "map", "") {
-            self.layer = 3 - layer;
-            cfg_set("map", self.layer);
-        }
-        if button(ui, 2.0, "", "-") {
-            zoom *= 0.5;
-        }
-        if button(ui, 3.0, "", "+") {
-            zoom *= 2.0;
-        }
-        sc = (sc * zoom).clamp(rect.width() as f64 / 4.0e7, 4.0);
-        self.mv = (cx, cy, sc);
-        let text = match (crate::location_state(), fix) {
-            (0, _) => "Tap the pin to allow location".to_string(),
-            (2, _) => "Location is off. Tap the pin".to_string(),
-            (_, None) => "Waiting for a fix\u{2026}".to_string(),
-            (_, Some((lat, lon, acc))) => format!("{lat:.6}, {lon:.6}  \u{00b1}{acc:.0} m"),
-        };
-        let g = painter.layout_no_wrap(text, FontId::new(14.0, bold()), p.text);
-        let chip = Rect::from_min_size(rect.min + vec2(10.0, 10.0), g.size() + vec2(24.0, 16.0));
-        painter.rect(chip, 16.0, p.panel, Stroke::new(1.0, p.line), StrokeKind::Inside);
-        painter.galley(chip.min + vec2(12.0, 8.0), g, p.text);
-        if zoom != 1.0 || resp.dragged() {
-            ui.ctx().request_repaint();
+            Err(e) => self.toast(ctx, format!("Could not save: {e}"), true),
         }
     }
 
@@ -823,6 +810,13 @@ impl App {
         let r = self.rect;
         let at = self.my_plan_pos(geo);
         let blue = Color32::from_rgb(37, 99, 235);
+        // Without a CRS, only degree files share coordinates with the fix.
+        let at = at.filter(|_| geo || self.proj.is_some() || self.data.as_ref().is_some_and(|d| d.bbox.0.abs().max(d.bbox.1.abs()) <= 180.0 && d.bbox.2.abs().max(d.bbox.3.abs()) <= 90.0));
+        let target = self.sel.and_then(|i| self.data.as_ref()?.pts.get(i).map(|q| (q.e, q.n)));
+        let screen = |e: f64, n: f64| r.center() + vec2(((e - self.cx) * self.sc) as f32, (-(n - self.cy) * self.sc) as f32);
+        if let (Some((e, n)), Some((te, tn))) = (at, target) {
+            ui.painter_at(r).line_segment([screen(e, n), screen(te, tn)], Stroke::new(1.5, blue));
+        }
         if let Some((e, n)) = at {
             let s = r.center() + vec2(((e - self.cx) * self.sc) as f32, (-(n - self.cy) * self.sc) as f32);
             let pt = ui.painter_at(r);
@@ -845,27 +839,13 @@ impl App {
         let full = ui.available_rect_before_wrap();
         let (tab, _) = ui.allocate_exact_size(vec2(full.width(), 46.0), Sense::hover());
         ui.painter().rect_filled(tab, 0.0, p.panel);
-        for (i, t) in ["Map", "Recent"].into_iter().enumerate() {
-            let r = Rect::from_min_size(tab.min + vec2(i as f32 * tab.width() / 2.0, 0.0), vec2(tab.width() / 2.0, 46.0));
-            let on = self.recent_tab == (i == 1);
-            ui.painter().text(r.center(), Align2::CENTER_CENTER, t, FontId::new(16.0, bold()), if on { p.accent } else { p.muted });
-            if on {
-                ui.painter().rect_filled(Rect::from_center_size(r.center_bottom() - vec2(0.0, 2.0), vec2(90.0, 3.0)), 1.0, p.accent);
-            }
-            if ui.interact(r, Id::new(("home-tab", i)), Sense::click()).clicked() {
-                self.recent_tab = i == 1;
-                ui.ctx().request_repaint();
-            }
-        }
-        if !self.recent_tab {
-            self.map_view(ui, p);
-            return;
-        }
+        ui.painter().text(tab.center(), Align2::CENTER_CENTER, "Recent", FontId::new(16.0, bold()), p.accent);
+        ui.painter().rect_filled(Rect::from_center_size(tab.center_bottom() - vec2(0.0, 2.0), vec2(90.0, 3.0)), 1.0, p.accent);
         if self.recent.is_empty() {
             let c = ui.available_rect_before_wrap().center();
             icon(ui.painter(), "page", Rect::from_center_size(c - vec2(0.0, 40.0), vec2(72.0, 72.0)), p.line);
             ui.painter().text(c + vec2(0.0, 20.0), Align2::CENTER_CENTER, "No recent files", FontId::new(17.0, bold()), p.muted);
-            ui.painter().text(c + vec2(0.0, 46.0), Align2::CENTER_CENTER, "Tap + to open a file", FontId::new(14.0, FontFamily::Proportional), p.muted);
+            ui.painter().text(c + vec2(0.0, 46.0), Align2::CENTER_CENTER, "Tap + to create a file", FontId::new(14.0, FontFamily::Proportional), p.muted);
         } else {
             let mut pick = None;
             scroll(ui, "home", |ui| {
@@ -892,13 +872,13 @@ impl App {
             }
         }
         let fab = Rect::from_center_size(full.right_bottom() - vec2(48.0, 48.0), vec2(60.0, 60.0));
-        let resp = ui.interact(fab, Id::new("fab"), Sense::click()).on_hover_text("Open file");
+        let resp = ui.interact(fab, Id::new("fab"), Sense::click()).on_hover_text("New file");
         ui.painter().circle_filled(fab.center(), 30.0, p.accent);
         for d in [vec2(12.0, 0.0), vec2(0.0, 12.0)] {
             ui.painter().line_segment([fab.center() - d, fab.center() + d], Stroke::new(3.0, p.on));
         }
         if resp.clicked() {
-            crate::pick_file();
+            self.new_file();
         }
     }
 
@@ -1033,17 +1013,6 @@ impl App {
         ui.add_space(12.0);
         ui.vertical_centered(|ui| {
             ui.set_max_width(ui.available_width().min(560.0));
-            if self.data.is_some() {
-                if big_btn(ui, "map-pin", "Plan view", p).clicked() {
-                    self.page = Page::Plan;
-                }
-                if big_btn(ui, "list", "Points review", p).clicked() {
-                    self.page = Page::Review;
-                }
-            }
-            if big_btn(ui, "page", "Other locations (SD card, Drive)", p).clicked() {
-                crate::pick_file();
-            }
             if !crate::has_files() {
                 self.files = None;
                 ui.add_space(32.0);
@@ -1062,9 +1031,6 @@ impl App {
             let list = self.files.get_or_insert_with(|| list_dir(dir));
             let mut tap = None;
             scroll(ui, "files", |ui| {
-                if *dir != root && file_row(ui, "..", true, p) {
-                    tap = Some(("..".to_string(), true));
-                }
                 for (n, folder) in list.iter() {
                     if file_row(ui, n, *folder, p) {
                         tap = Some((n.clone(), *folder));
@@ -1079,11 +1045,7 @@ impl App {
                     crate::read_path(&self.dir.join(n));
                     return;
                 }
-                if n == ".." {
-                    self.dir.pop();
-                } else {
-                    self.dir.push(n);
-                }
+                self.dir.push(n);
                 self.files = None;
             }
         }
@@ -1191,6 +1153,8 @@ impl App {
         let (header, preview) = (preview.starts_with('H'), preview[1..].to_string());
         let kml = name.to_ascii_lowercase().ends_with(".kml");
         let mut go = false;
+        let mut save = false;
+        let mut renamed = name.clone();
         Frame::new().inner_margin(12.0).show(ui, |ui| {
             ui.horizontal(|ui| {
                 go = big_btn(ui, "check", "Open", p).clicked();
@@ -1199,8 +1163,15 @@ impl App {
                         crate::edit_text(crate::EDIT_FILE, n, t, false, self.dark);
                     }
                 }
-                ui.add(egui::Label::new(RichText::new(rtl(&name)).color(p.muted)).truncate());
+                save = ui.add_sized(vec2(80.0, 48.0), egui::Button::new(RichText::new("Save").font(FontId::new(15.0, bold())))).clicked();
             });
+            if cfg!(target_os = "android") {
+                if ui.add(egui::Button::new(format!("File name: {name}")).wrap().min_size(vec2(ui.available_width(), 40.0))).clicked() {
+                    crate::edit_text(crate::EDIT_NAME, "File name", &name, true, self.dark);
+                }
+            } else {
+                ui.add(egui::TextEdit::singleline(&mut renamed).desired_width(f32::INFINITY));
+            }
             if !kml {
                 if !header {
                     ui.horizontal(|ui| {
@@ -1239,6 +1210,14 @@ impl App {
                 }
             }
         });
+        if renamed != name {
+            if let Some(d) = &mut self.draft {
+                d.0 = renamed;
+            }
+        }
+        if save {
+            self.save_draft(&ctx);
+        }
         if go {
             self.open(&ctx);
         }
@@ -1642,19 +1621,14 @@ impl App {
                 self.toast = None;
             }
         }
-        if now < 1.9 {
-            let screen = ctx.content_rect();
-            let a = if now < 1.4 { 1.0 } else { ((1.9 - now) / 0.5) as f32 };
-            egui::Area::new(Id::new("splash")).order(egui::Order::Tooltip).fixed_pos(screen.min).show(ctx, |ui| {
-                ui.set_opacity(a.clamp(0.0, 1.0));
-                let (r, _) = ui.allocate_exact_size(screen.size(), Sense::click());
-                ui.painter().rect_filled(r, 0.0, Color32::from_rgb(15, 23, 42));
-                let pop = (0.6 + 0.4 * (now / 0.6).min(1.0)) as f32;
-                let s = 120.0 * pop;
-                logo(ui.painter(), Rect::from_center_size(r.center() - vec2(0.0, 24.0), vec2(s, s)));
-                ui.painter().text(r.center() + vec2(0.0, 62.0), Align2::CENTER_CENTER, "GeoPoints", FontId::new(28.0, bold()), Color32::from_rgb(229, 231, 235));
-                ui.painter().text(r.center() + vec2(0.0, 92.0), Align2::CENTER_CENTER, "Survey points on a plan", FontId::new(15.0, FontFamily::Proportional), Color32::from_rgb(148, 163, 184));
-            });
+        let t = now - *self.splash.get_or_insert(now);
+        if t < 1.2 {
+            let r = ctx.content_rect();
+            let mut pt = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, Id::new("splash")));
+            pt.set_opacity(((1.2 - t) / 0.3).clamp(0.0, 1.0) as f32);
+            pt.rect_filled(r, 0.0, Color32::from_rgb(15, 23, 42));
+            logo(&pt, Rect::from_center_size(r.center(), vec2(128.0, 128.0)));
+            pt.text(r.center() + vec2(0.0, 96.0), Align2::CENTER_CENTER, "GeoPoints", FontId::new(28.0, bold()), Color32::from_rgb(229, 231, 235));
             ctx.request_repaint();
         }
     }
@@ -1681,6 +1655,10 @@ impl App {
 }
 
 impl eframe::App for App {
+    fn clear_color(&self, _v: &egui::Visuals) -> [f32; 4] {
+        Color32::from_rgb(15, 23, 42).to_normalized_gamma_f32()
+    }
+
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.dark = match self.tm { 1 => false, 2 => true, _ => crate::system_dark().unwrap_or_else(|| ctx.system_theme() != Some(egui::Theme::Light)) };

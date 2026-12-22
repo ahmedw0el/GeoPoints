@@ -26,6 +26,7 @@ pub(crate) static CFG: OnceLock<PathBuf> = OnceLock::new();
 pub(crate) static EDITED: Mutex<Option<(i32, String)>> = Mutex::new(None);
 pub(crate) const EDIT_FILE: i32 = 0;
 pub(crate) const EDIT_CRS: i32 = 1;
+pub(crate) const EDIT_NAME: i32 = 2;
 pub(crate) static BACK: AtomicBool = AtomicBool::new(false);
 pub(crate) static HOME: AtomicBool = AtomicBool::new(true);
 /// System bar / cutout / keyboard insets in physical pixels: left, top, right, bottom.
