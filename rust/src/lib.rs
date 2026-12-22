@@ -1,3 +1,4 @@
+mod dxf;
 mod export;
 mod icons;
 mod map;
@@ -93,6 +94,20 @@ pub(crate) fn open_system() {
 }
 
 #[allow(unused_variables)]
+/// Edits the file text in place; `r` is in physical pixels. Save posts EDIT_FILE.
+#[allow(unused_variables)]
+pub(crate) fn edit_inline(r: eframe::egui::Rect, text: &str, dark: bool) {
+    #[cfg(target_os = "android")]
+    android::edit_inline(r, text, dark);
+}
+
+/// Sends the app to the background, as Back does on the home screen.
+pub(crate) fn leave_app() {
+    #[cfg(target_os = "android")]
+    android::leave();
+}
+
+#[allow(unused_variables)]
 pub(crate) fn set_bars(light: bool) {
     #[cfg(target_os = "android")]
     android::call_bool("setLightBars", light);
@@ -152,6 +167,7 @@ pub(crate) fn pick_file() {
     std::thread::spawn(|| {
         if let Some(f) = rfd::FileDialog::new()
             .add_filter("Points (TXT, CSV, KML)", &["txt", "csv", "kml", "xyz", "pts"])
+            .add_filter("DXF drawing", &["dxf"])
             .add_filter("All files", &["*"])
             .pick_file()
         {
@@ -278,6 +294,29 @@ pub(crate) mod android {
         if env.exception_check().unwrap_or(false) {
             let _ = env.exception_clear();
         }
+    }
+
+    pub fn edit_inline(r: eframe::egui::Rect, text: &str, dark: bool) {
+        let Some(app) = APP.get() else { return };
+        let Ok(vm) = (unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) }) else { return };
+        let Ok(mut env) = vm.attach_current_thread() else { return };
+        let res = env.with_local_frame(8, |env| -> Result<(), jni::errors::Error> {
+            let t = env.new_string(text)?;
+            let act = unsafe { JObject::from_raw(app.activity_as_ptr().cast()) };
+            let args = [JValue::Int(r.left() as i32), JValue::Int(r.top() as i32), JValue::Int(r.width() as i32), JValue::Int(r.height() as i32), JValue::Object(&t), JValue::Bool(dark as jboolean)];
+            env.call_method(&act, "editInline", "(IIIILjava/lang/String;Z)V", &args)?;
+            Ok(())
+        });
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+        }
+        if let Err(e) = res {
+            crate::post(Err(format!("Cannot open the editor: {e}")));
+        }
+    }
+
+    pub fn leave() {
+        let _ = call("moveTaskToBack", "(Z)Z", &[JValue::Bool(1)]);
     }
 
     pub fn call_bool(method: &str, v: bool) {

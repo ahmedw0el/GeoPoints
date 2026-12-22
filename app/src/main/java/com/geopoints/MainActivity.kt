@@ -160,6 +160,100 @@ class MainActivity : NativeActivity() {
         scroller.forceFinished(true)
     }
 
+    // In-place editor: a borderless window laid exactly over the file text.
+    fun editInline(x: Int, y: Int, w: Int, h: Int, text: String, dark: Boolean) {
+        runOnUiThread {
+            if (isFinishing || editor?.isShowing == true) return@runOnUiThread
+            val theme = if (dark) android.R.style.Theme_Material_NoActionBar
+                else android.R.style.Theme_Material_Light_NoActionBar
+            val d = Dialog(this, theme)
+            val c = d.context
+            val dp = resources.displayMetrics.density
+            val pad = (12 * dp).toInt()
+            val field = EditText(c).apply {
+                setText(text)
+                hint = "One point per line: P,E,N,Z,D"
+                gravity = Gravity.TOP or Gravity.START
+                typeface = Typeface.MONOSPACE
+                textSize = 14f
+                setPadding(pad, pad, pad, pad)
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS or
+                    InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI
+                setHorizontallyScrolling(true)
+            }
+            val original = field.text.toString()
+
+            fun leave() {
+                if (field.text.toString() == original) d.dismiss()
+                else AlertDialog.Builder(c)
+                    .setMessage("Discard changes?")
+                    .setPositiveButton("Discard") { _, _ -> d.dismiss() }
+                    .setNegativeButton("Keep editing", null)
+                    .show()
+            }
+
+            fun button(label: String, action: () -> Unit) = Button(c, null, android.R.attr.borderlessButtonStyle).apply {
+                this.text = label
+                setOnClickListener { action() }
+            }
+
+            val bar = LinearLayout(c).apply {
+                gravity = Gravity.END
+                addView(button("Cancel") { leave() })
+                addView(button("Save") {
+                    try {
+                        nativeEdited(0, field.text.toString())
+                    } catch (_: Throwable) {
+                    }
+                    d.dismiss()
+                })
+            }
+            d.setContentView(LinearLayout(c).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(bar)
+                addView(field, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+            })
+            d.setCanceledOnTouchOutside(false)
+            d.setOnKeyListener { _, key, e ->
+                if (key == KeyEvent.KEYCODE_BACK) {
+                    if (e.action == KeyEvent.ACTION_UP) leave()
+                    true
+                } else false
+            }
+            val win = d.window ?: return@runOnUiThread
+            win.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+            win.addFlags(WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN)
+            win.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+            win.setGravity(Gravity.TOP or Gravity.LEFT)
+            win.decorView.setPadding(0, 0, 0, 0)
+
+            fun place(top: Int, height: Int) {
+                val a = win.attributes
+                if (a.y == top && a.height == height && a.width == w) return
+                a.x = x
+                a.y = top
+                a.width = w
+                a.height = height
+                win.attributes = a
+            }
+
+            // Shrink above the keyboard; move up if too little room would remain.
+            val frame = android.graphics.Rect()
+            win.decorView.viewTreeObserver.addOnGlobalLayoutListener {
+                win.decorView.getWindowVisibleDisplayFrame(frame)
+                val room = minOf(y + h, frame.bottom)
+                val height = maxOf(room - y, minOf(h, (160 * dp).toInt()))
+                place(maxOf(minOf(y, room - height), frame.top), height)
+            }
+            d.setOnDismissListener { editor = null }
+            editor = d
+            d.show()
+            place(y, h)
+            field.requestFocus()
+        }
+    }
+
     /** Full screen native editor: real keyboard, selection, copy and paste, smooth scrolling. */
     @Suppress("unused")
     fun editText(kind: Int, title: String, text: String, single: Boolean, dark: Boolean) {

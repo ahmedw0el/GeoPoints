@@ -1,5 +1,5 @@
 #![allow(deprecated)]
-use crate::{icons, map, model::*, text::rtl, BACK, CTX, EDITED, HOME, INBOX};
+use crate::{dxf, icons, map, model::*, text::rtl, BACK, CTX, EDITED, HOME, INBOX};
 use eframe::egui::{
     self, pos2, vec2, Align, Align2, Color32, Context, FontFamily, FontId, Frame, Id, Layout, Margin, Pos2, Rect, RichText,
     Sense, Shape, Stroke, StrokeKind, Ui,
@@ -127,16 +127,22 @@ fn icon_btn(ui: &mut Ui, name: &str, size: f32, active: bool, p: Pal) -> egui::R
     resp
 }
 
-fn tool_btn(ui: &mut Ui, name: &str, label: &str, w: f32, active: bool, p: Pal) -> egui::Response {
-    let (r, resp) = ui.allocate_exact_size(vec2(w, 42.0), Sense::click());
-    if ui.is_rect_visible(r) {
-        let fill = if active { p.accent } else if resp.hovered() { p.bg } else { p.card };
-        ui.painter().rect_filled(r, 3.0, fill);
-        let col = if active { p.on } else { p.text };
-        icon(ui.painter(), name, Rect::from_center_size(pos2(r.center().x, r.top() + 14.0), vec2(18.0, 18.0)), col);
-        ui.painter().text(pos2(r.center().x, r.bottom() - 9.0), Align2::CENTER_CENTER, label, FontId::new(11.0, FontFamily::Proportional), col);
+/// Great-circle distance in metres between two (latitude, longitude) pairs.
+fn ground_distance(a: (f64, f64), b: (f64, f64)) -> f64 {
+    let (la, lb) = (a.0.to_radians(), b.0.to_radians());
+    let h = ((lb - la) / 2.0).sin().powi(2) + la.cos() * lb.cos() * ((b.1 - a.1).to_radians() / 2.0).sin().powi(2);
+    2.0 * 6_371_008.8 * h.sqrt().min(1.0).asin()
+}
+
+fn distance_text(m: f64, imperial: bool) -> String {
+    let (v, unit, big, big_unit) = if imperial { (m / 0.3048, "ft", 5280.0, "mi") } else { (m, "m", 1000.0, "km") };
+    if v >= big {
+        format!("{:.2} {big_unit}", v / big)
+    } else if v < 10.0 {
+        format!("{v:.1} {unit}")
+    } else {
+        format!("{v:.0} {unit}")
     }
-    resp
 }
 
 fn logo(pt: &egui::Painter, r: Rect) {
@@ -659,6 +665,16 @@ pub struct App {
     show_opts: bool,
     rect: Rect,
     cursor: Option<(f64, f64)>,
+    pinching: bool,
+    card_h: f32,
+    /// 0 is metric, 1 is imperial.
+    units: usize,
+    dxf: Option<dxf::Drawing>,
+    /// The picker was opened from the Add DXF button.
+    adding_dxf: bool,
+    dxf_panel: bool,
+    /// Open the in-place editor on the next review frame.
+    edit_now: bool,
     toast: Option<(String, bool, f64)>,
     draft: Option<(String, String)>,
     recent: Vec<String>,
@@ -679,8 +695,8 @@ impl App {
         let mut a = App {
             page: Page::Home, tm: cfg_num("mode", if std::fs::read_to_string(crate::cfg_path()).unwrap_or_default().contains("theme=light") { 1.0 } else { 0.0 }) as usize % 3, col: cfg_num("color", 0.0) as usize % 7, hue: cfg_num("hue", 0.55), amoled: cfg_num("amoled", 0.0) > 0.5, confirm: false, saved_as: None, doomed: None, splash: None, dir: crate::files_root(), files: None, dark, applied: None, crs: "auto".into(), crs_sel: "auto".into(), custom: String::new(),
             proj: None, wgs: wgs84(), proj_err: None, data: None, sel: None, sel_wgs: None, cx: 0.0, cy: 0.0, sc: 1.0, fit: false,
-            mode: Mode::Pan, wstart: None, show_opts: false, rect: Rect::ZERO, cursor: None, toast: None, draft: None, recent: recent_list(), bar: true, order: [Order::Auto, Order::Penzd, Order::Pnezd][cfg_num("order", 0.0) as usize % 3], preview: None, back: cfg_num("back", 0.0) as usize % 3, layer: cfg_num("map", 0.0) as usize % 3, tiles: Default::default(), ins: (0.0, 0.0, 0.0, 0.0),
-            o: Opts { line: false, labels: false, desc: false, elev: false, grid: true, axis: true, scale: true, north: true, step: 0, style: 0, marker: 1 },
+            mode: Mode::Pan, wstart: None, show_opts: false, rect: Rect::ZERO, cursor: None, pinching: false, card_h: 0.0, dxf: None, adding_dxf: false, dxf_panel: false, units: cfg_num("units", 0.0) as usize % 2, edit_now: false, toast: None, draft: None, recent: recent_list(), bar: true, order: [Order::Auto, Order::Penzd, Order::Pnezd][cfg_num("order", 0.0) as usize % 3], preview: None, back: cfg_num("back", 0.0) as usize % 3, layer: 0, tiles: Default::default(), ins: (0.0, 0.0, 0.0, 0.0),
+            o: Opts { line: false, labels: false, desc: false, elev: false, grid: true, axis: false, scale: false, north: true, step: 0, style: 0, marker: 1 },
         };
         a.apply_crs(crs);
         a
@@ -744,6 +760,8 @@ impl App {
                 self.recent = recent_list();
                 let not_deg = !d.geo && self.proj.is_none() && (d.bbox.0.abs().max(d.bbox.1.abs()) > 180.0 || d.bbox.2.abs().max(d.bbox.3.abs()) > 90.0);
                 self.data = Some(d);
+                self.dxf = None;
+                self.dxf_panel = false;
                 self.sel = None;
                 self.sel_wgs = None;
                 self.fit = true;
@@ -763,7 +781,16 @@ impl App {
     fn poll(&mut self, ctx: &Context) {
         let r = INBOX.lock().unwrap().take();
         match r {
-            Some(Ok((n, b))) => self.review(n, b),
+            Some(Ok((n, b))) => {
+                let is_dxf = n.to_ascii_lowercase().ends_with(".dxf");
+                if std::mem::take(&mut self.adding_dxf) && !is_dxf {
+                    self.toast(ctx, "Choose a .dxf file", true);
+                } else if is_dxf {
+                    self.add_dxf(ctx, &b);
+                } else {
+                    self.review(n, b);
+                }
+            }
             Some(Err(e)) => self.toast(ctx, e, true),
             None => {}
         }
@@ -774,6 +801,7 @@ impl App {
                     *text = t;
                     self.preview = None;
                 }
+                self.save_draft(ctx);
             }
             Some((crate::EDIT_NAME, t)) => {
                 if let Some((name, _)) = &mut self.draft {
@@ -792,8 +820,12 @@ impl App {
         for f in ctx.input(|i| i.raw.dropped_files.clone()) {
             crate::read_path(f.path());
         }
-        if BACK.swap(false, Ordering::Relaxed) {
-            if self.confirm {
+        // NativeActivity delivers Back (button or edge swipe) as a key press.
+        let key = ctx.input(|i| i.key_pressed(egui::Key::BrowserBack));
+        if BACK.swap(false, Ordering::Relaxed) | key {
+            if self.dxf_panel && self.page == Page::Plan {
+                self.dxf_panel = false;
+            } else if self.confirm {
                 self.confirm = false;
             } else if self.page == Page::File && self.dir != crate::files_root() {
                 self.dir.pop();
@@ -802,6 +834,8 @@ impl App {
                 self.page = Page::Settings;
             } else if self.sel.is_some() && self.page == Page::Plan {
                 self.sel = None;
+            } else if self.page == Page::Home {
+                crate::leave_app();
             } else {
                 self.page = Page::Home;
             }
@@ -876,7 +910,7 @@ impl App {
         self.saved_as = None;
         self.preview = None;
         self.page = Page::Review;
-        crate::edit_text(crate::EDIT_FILE, "New file", "", false, self.dark);
+        self.edit_now = true;
     }
 
     fn save_draft(&mut self, ctx: &Context) {
@@ -923,7 +957,32 @@ impl App {
         let target = self.sel.and_then(|i| self.data.as_ref()?.pts.get(i).map(|q| (q.e, q.n)));
         let screen = |e: f64, n: f64| r.center() + vec2(((e - self.cx) * self.sc) as f32, (-(n - self.cy) * self.sc) as f32);
         if let (Some((e, n)), Some((te, tn))) = (at, target) {
-            ui.painter_at(r).line_segment([screen(e, n), screen(te, tn)], Stroke::new(1.5, blue));
+            let (from, to) = (screen(e, n), screen(te, tn));
+            let pt = ui.painter_at(r);
+            pt.line_segment([from, to], Stroke::new(1.5, blue));
+            let fix = *crate::FIX.lock().unwrap();
+            if let (Some((lat, lon, _)), Some((plon, plat))) = (fix, self.sel_wgs) {
+                // Label the middle of the part of the line that is on screen and clear of the point card.
+                let mut free = r.shrink(24.0);
+                if !self.show_opts {
+                    free.max.y = (free.max.y - self.card_h).max(free.min.y);
+                }
+                let d = to - from;
+                let (mut t0, mut t1) = (0.0f32, 1.0f32);
+                for (start, step, lo, hi) in [(from.x, d.x, free.min.x, free.max.x), (from.y, d.y, free.min.y, free.max.y)] {
+                    if step.abs() > 1e-3 {
+                        let (a, b) = ((lo - start) / step, (hi - start) / step);
+                        t0 = t0.max(a.min(b));
+                        t1 = t1.min(a.max(b));
+                    }
+                }
+                let mid = if t0 <= t1 { from + d * ((t0 + t1) / 2.0) } else { free.center() };
+                let text = distance_text(ground_distance((lat, lon), (plat, plon)), self.units == 1);
+                let g = pt.layout_no_wrap(text, FontId::new(13.0, bold()), Color32::WHITE);
+                let bg = Rect::from_center_size(mid, g.size() + vec2(14.0, 8.0));
+                pt.rect_filled(bg, 3.0, blue);
+                pt.galley(bg.center() - g.size() / 2.0, g, Color32::WHITE);
+            }
         }
         if let Some((e, n)) = at {
             let s = r.center() + vec2(((e - self.cx) * self.sc) as f32, (-(n - self.cy) * self.sc) as f32);
@@ -931,7 +990,7 @@ impl App {
             pt.circle_filled(s, 18.0, Color32::from_rgba_unmultiplied(37, 99, 235, 50));
             pt.circle(s, 7.0, blue, Stroke::new(2.5, Color32::WHITE));
         }
-        let b = Rect::from_min_size(pos2(r.max.x - 56.0, r.min.y + 56.0), vec2(44.0, 44.0));
+        let b = Rect::from_min_size(pos2(r.max.x - 56.0, (r.max.y - 56.0 - if self.sel.is_some() && !self.show_opts { self.card_h + 10.0 } else { 0.0 }).max(r.min.y + 8.0)), vec2(44.0, 44.0));
         ui.painter().circle(b.center(), 22.0, p.panel, Stroke::new(1.0, p.line));
         icon(ui.painter(), "map-pin", b.shrink(11.0), blue);
         if ui.interact(b, Id::new("me"), Sense::click()).on_hover_text("My location").clicked() {
@@ -1016,6 +1075,15 @@ impl App {
                             ui.colored_label(Color32::from_rgb(239, 68, 68), e);
                         }
                     });
+                    ui.add_space(3.0);
+                    group(p, true, true).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(RichText::new("Units").font(FontId::new(16.0, bold())));
+                        if let Some(i) = segmented(ui, &["Metric", "Imperial"], self.units, p) {
+                            self.units = i;
+                            cfg_set("units", i);
+                        }
+                    });
                     head(ui, "Appearance", p);
                     group(p, true, false).show(ui, |ui| {
                         ui.set_width(ui.available_width());
@@ -1095,6 +1163,7 @@ impl App {
                     if ui.button("Reset").clicked() {
                         let _ = std::fs::remove_file(crate::cfg_path());
                         (self.tm, self.col, self.hue, self.amoled, self.back, self.layer, self.order) = (0, 0, 0.55, false, 0, 0, Order::Auto);
+                        self.units = 0;
                         self.crs_sel = "auto".into();
                         self.custom.clear();
                         self.apply_crs("auto".into());
@@ -1170,7 +1239,7 @@ impl App {
                     } else {
                         std::fs::read(&saved).is_ok_and(|b| b == bytes).then_some(saved)
                     };
-                    crate::edit_text(crate::EDIT_FILE, &name, &text, false, self.dark);
+                    self.edit_now = true;
                     self.draft = Some((name, text));
                     self.preview = None;
                     self.page = Page::Review;
@@ -1328,9 +1397,7 @@ impl App {
             ui.horizontal(|ui| {
                 go = big_btn(ui, "check", "Open", p).clicked();
                 if cfg!(target_os = "android") && ui.add_sized(vec2(96.0, 48.0), egui::Button::new(RichText::new("Edit text").font(FontId::new(15.0, bold())))).clicked() {
-                    if let Some((n, t)) = &self.draft {
-                        crate::edit_text(crate::EDIT_FILE, n, t, false, self.dark);
-                    }
+                    self.edit_now = true;
                 }
                 save = ui.add_sized(vec2(80.0, 48.0), egui::Button::new(RichText::new("Save").font(FontId::new(15.0, bold())))).clicked();
             });
@@ -1357,6 +1424,13 @@ impl App {
             }
             ui.add_space(4.0);
             if cfg!(target_os = "android") {
+                // The editor covers exactly the area the text is shown in.
+                if std::mem::take(&mut self.edit_now) {
+                    if let Some((_, text)) = &self.draft {
+                        let r = ui.available_rect_before_wrap() * ui.ctx().pixels_per_point();
+                        crate::edit_inline(r, text, self.dark);
+                    }
+                }
                 scroll(ui, "review", |ui| {
                     if let Some((_, text)) = &self.draft {
                         lines_view(ui, text, p);
@@ -1395,46 +1469,141 @@ impl App {
     fn popup(&mut self, ctx: &Context, p: Pal) {
         let (Some(i), Some(d)) = (self.sel, &self.data) else { return };
         let Some(pt) = d.pts.get(i) else { return };
-        let w = (self.rect.width() - 48.0).clamp(160.0, 340.0);
+        let w = (self.rect.width() - 48.0).clamp(160.0, 240.0);
         let max_h = (self.rect.height() - 40.0).max(80.0);
         let mut close = false;
-        egui::Area::new(Id::new("pt")).order(egui::Order::Middle).pivot(Align2::CENTER_BOTTOM).fixed_pos(self.rect.center_bottom() - vec2(0.0, 10.0)).show(ctx, |ui| {
-            card(p).show(ui, |ui| {
+        let area = egui::Area::new(Id::new("pt")).order(egui::Order::Middle).pivot(Align2::CENTER_BOTTOM).fixed_pos(self.rect.center_bottom() - vec2(0.0, 10.0)).show(ctx, |ui| {
+            card(p).inner_margin(Margin::symmetric(10, 6)).show(ui, |ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 1.0);
+                ui.spacing_mut().interact_size.y = 16.0;
                 ui.set_width(w);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("Point {}", pt.p)).font(FontId::new(16.0, bold())).color(p.accent));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| close = icon_btn(ui, "xmark", 30.0, false, p).clicked());
+                    ui.label(RichText::new(format!("Point {}", pt.p)).font(FontId::new(14.0, bold())).color(p.accent));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| close = icon_btn(ui, "xmark", 24.0, false, p).clicked());
                 });
                 let wg = match self.sel_wgs {
                     Some((lo, la)) => format!("{la:.7}, {lo:.7}"),
                     None => "set source CRS in Settings".into(),
                 };
                 egui::ScrollArea::vertical().max_height(max_h).show(ui, |ui| {
-                    for (k, v) in [("Easting", pt.e.to_string()), ("Northing", pt.n.to_string()), ("Elevation", pt.z.to_string()), ("Description", if pt.d.is_empty() { "-".into() } else { rtl(&pt.d) }), ("WGS84", wg)] {
+                    for (k, v) in [("E", pt.e.to_string()), ("N", pt.n.to_string()), ("Z", pt.z.to_string()), ("Desc", if pt.d.is_empty() { "-".into() } else { rtl(&pt.d) }), ("WGS84", wg)] {
                         ui.horizontal_top(|ui| {
-                            ui.allocate_ui_with_layout(vec2(84.0, 16.0), Layout::left_to_right(Align::Min), |ui| {
-                                ui.set_min_width(84.0);
-                                ui.label(RichText::new(k).size(13.0).color(p.muted));
+                            ui.allocate_ui_with_layout(vec2(44.0, 14.0), Layout::left_to_right(Align::Min), |ui| {
+                                ui.set_min_width(44.0);
+                                ui.label(RichText::new(k).size(12.0).color(p.muted));
                             });
-                            ui.add(egui::Label::new(RichText::new(v).size(13.0)).wrap());
+                            ui.add(egui::Label::new(RichText::new(v).size(12.0)).wrap());
                         });
                     }
                 });
             });
         });
+        self.card_h = area.response.rect.height();
         if close {
             self.sel = None;
         }
     }
 
+    fn add_dxf(&mut self, ctx: &Context, bytes: &[u8]) {
+        let Some(points) = self.data.as_ref().map(|d| d.bbox) else {
+            self.toast(ctx, "Open a points file first, then add the DXF", true);
+            return;
+        };
+        match dxf::parse(bytes) {
+            Ok(d) => {
+                let skipped: usize = d.skipped.values().sum();
+                let kinds = d.skipped.keys().cloned().collect::<Vec<_>>().join(", ");
+                // Far apart means more than ten times the size of the points away.
+                let reach = 10.0 * (points.1 - points.0).max(points.3 - points.2).max(if self.data.as_ref().is_some_and(|d| d.geo) { 0.01 } else { 100.0 });
+                let far = d.bbox().is_some_and(|b| b.0 > points.1 + reach || b.1 < points.0 - reach || b.2 > points.3 + reach || b.3 < points.2 - reach);
+                self.dxf = Some(d);
+                self.page = Page::Plan;
+                self.fit = true;
+                if far {
+                    self.toast(ctx, "The DXF is far from your points. Check that both use the same coordinates.", true);
+                } else if skipped > 0 {
+                    self.toast(ctx, format!("DXF added. Not drawn: {skipped} ({kinds})"), true);
+                } else {
+                    self.toast(ctx, "DXF added", false);
+                }
+            }
+            Err(e) => self.toast(ctx, e, true),
+        }
+    }
+
+    fn draw_dxf(&self, painter: &egui::Painter, rect: Rect, p: Pal, tx: impl Fn(f64, f64) -> Pos2) {
+        let Some(d) = &self.dxf else { return };
+        let light = |c: Color32| 0.3 * c.r() as f32 + 0.59 * c.g() as f32 + 0.11 * c.b() as f32;
+        let mut shapes = Vec::new();
+        for it in d.items.iter().filter(|i| d.layers[i.layer].1) {
+            let (a, b) = (tx(it.bbox.0, it.bbox.3), tx(it.bbox.1, it.bbox.2));
+            if !rect.expand(200.0).intersects(Rect::from_min_max(a, b)) {
+                continue;
+            }
+            // Colours that would vanish into the background are drawn in the text colour.
+            let col = dxf::aci(it.color).map(|(r, g, b)| Color32::from_rgb(r, g, b)).filter(|c| (light(*c) - light(p.canvas)).abs() > 60.0).unwrap_or(p.text);
+            let q = tx(it.pts[0].0, it.pts[0].1);
+            if let Some((s, h)) = &it.text {
+                let size = (h * self.sc) as f32;
+                if size >= 6.0 {
+                    painter.text(q, Align2::LEFT_BOTTOM, rtl(s), FontId::new(size.min(60.0), FontFamily::Proportional), col);
+                }
+            } else if it.pts.len() == 1 {
+                shapes.push(Shape::circle_filled(q, 1.5, col));
+            } else {
+                shapes.push(Shape::line(it.pts.iter().map(|v| tx(v.0, v.1)).collect(), Stroke::new(1.0, col)));
+            }
+        }
+        painter.extend(shapes);
+    }
+
+    /// Layer switches for the loaded DXF.
+    fn dxf_layers(&mut self, ctx: &Context, p: Pal) {
+        if !self.dxf_panel {
+            return;
+        }
+        let r = self.rect;
+        let Some(d) = &mut self.dxf else { return };
+        let (mut replace, mut remove) = (false, false);
+        egui::Area::new(Id::new("dxf")).order(egui::Order::Foreground).pivot(Align2::LEFT_BOTTOM).fixed_pos(r.left_bottom() + vec2(10.0, -10.0)).show(ctx, |ui| {
+            Frame::new().fill(p.panel).stroke(Stroke::new(1.0, p.line)).corner_radius(6.0).inner_margin(10.0).show(ui, |ui| {
+                ui.set_width(220.0f32.min(r.width() - 90.0));
+                ui.label(RichText::new("DXF layers").font(FontId::new(14.0, bold())));
+                egui::ScrollArea::vertical().max_height((r.height() - 120.0).clamp(60.0, 260.0)).show(ui, |ui| {
+                    for (name, on) in &mut d.layers {
+                        ui.checkbox(on, rtl(name));
+                    }
+                });
+                ui.horizontal(|ui| {
+                    replace = ui.button("Replace").clicked();
+                    remove = ui.button("Remove DXF").clicked();
+                });
+            });
+        });
+        if replace {
+            self.dxf_panel = false;
+            self.adding_dxf = true;
+            crate::pick_file();
+        }
+        if remove {
+            self.dxf = None;
+            self.dxf_panel = false;
+            self.fit = true;
+        }
+    }
+
     fn fit_to(&mut self, rect: Rect) {
         if let Some(d) = &self.data {
-            let b = d.bbox;
+            let mut b = d.bbox;
+            let single = d.pts.len() == 1 && self.dxf.is_none();
+            if let Some(x) = self.dxf.as_ref().and_then(|d| d.bbox()) {
+                b = (b.0.min(x.0), b.1.max(x.1), b.2.min(x.2), b.3.max(x.3));
+            }
             self.cx = (b.0 + b.1) / 2.0;
             self.cy = (b.2 + b.3) / 2.0;
             let (dx, dy) = ((b.1 - b.0).max(1e-9), (b.3 - b.2).max(1e-9));
             self.sc = ((rect.width() as f64 / dx).min(rect.height() as f64 / dy) * 0.8).clamp(1e-9, 1e12);
-            if d.pts.len() == 1 {
+            if single {
                 self.sc = 1.0;
             }
         }
@@ -1481,7 +1650,19 @@ impl App {
             self.fit_to(rect);
             self.fit = false;
         }
+        // Two fingers zoom and pan; the lifted pinch must not also drag or tap.
+        let multi = ui.input(|i| i.multi_touch()).filter(|m| rect.contains(m.start_pos));
+        if let Some(m) = multi {
+            self.pinching = true;
+            self.wstart = None;
+            self.zoom_at(m.zoom_delta as f64, m.center_pos, rect);
+            self.cx -= m.translation_delta.x as f64 / self.sc;
+            self.cy += m.translation_delta.y as f64 / self.sc;
+        } else if !ui.input(|i| i.pointer.any_down() || i.pointer.any_released()) {
+            self.pinching = false;
+        }
         match self.mode {
+            _ if self.pinching => {}
             Mode::Pan => {
                 if resp.dragged() {
                     let dl = resp.drag_delta();
@@ -1519,10 +1700,10 @@ impl App {
                 }
             }
         }
-        if resp.double_clicked() {
+        if resp.double_clicked() && !self.pinching {
             self.fit = true;
         }
-        if resp.hovered() || resp.dragged() {
+        if !self.pinching && (resp.hovered() || resp.dragged()) {
             let (scroll, pinch) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
             let f = (scroll * 0.0016).exp() as f64 * pinch as f64;
             if (f - 1.0).abs() > 1e-6 {
@@ -1610,6 +1791,7 @@ impl App {
                 }
             }
         }
+        self.draw_dxf(&painter, rect, p, tx);
         // line (decimated to ~1px) and markers
         let vis = rect.expand(60.0);
         if self.o.line && d.pts.len() > 1 {
@@ -1680,7 +1862,7 @@ impl App {
             let f = raw / pw;
             let l = pw * if f <= 1.0 { 1.0 } else if f <= 2.0 { 2.0 } else if f <= 5.0 { 5.0 } else { 10.0 };
             let w = (l * sc) as f32;
-            let (x, y) = (rect.right() - 24.0 - w, rect.bottom() - 30.0);
+            let (x, y) = (rect.right() - 68.0 - w, rect.bottom() - 30.0);
             let st = Stroke::new(2.0, p.text);
             painter.add(Shape::line(vec![pos2(x, y - 5.0), pos2(x, y), pos2(x + w, y), pos2(x + w, y - 5.0)], st));
             painter.text(pos2(x + w / 2.0, y - 7.0), Align2::CENTER_BOTTOM, format!("{l}"), FontId::new(11.0, FontFamily::Proportional), p.text);
@@ -1706,12 +1888,12 @@ impl App {
     }
 
     fn toolbar(&mut self, ui: &mut Ui, p: Pal) {
-        egui::Panel::bottom("tb").exact_size(if self.bar { 108.0 } else { 50.0 }).frame(Frame::new().fill(p.panel).stroke(Stroke::new(1.0, p.line))).show(ui, |ui| {
+        egui::Panel::bottom("tb").exact_size(if self.bar { 58.0 } else { 40.0 }).frame(Frame::new().fill(p.panel).stroke(Stroke::new(1.0, p.line))).show(ui, |ui| {
             ui.spacing_mut().item_spacing = vec2(4.0, 2.0);
             // The readout stays visible when the tools are hidden.
             let readout = self.readout();
             if !self.bar {
-                let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
+                let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 16.0), Sense::hover());
                 ui.painter().text(line.center(), Align2::CENTER_CENTER, readout, FontId::new(12.0, FontFamily::Proportional), p.muted);
                 let (r, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click());
                 icon(ui.painter(), "nav-arrow-up", Rect::from_center_size(r.center(), vec2(20.0, 20.0)), p.muted);
@@ -1720,21 +1902,21 @@ impl App {
                 }
                 return;
             }
-            let w = ((ui.available_width() - 20.0) / 4.0).min(96.0);
+            let sz = ((ui.available_width() - 26.0) / 10.0).min(38.0);
             ui.horizontal(|ui| {
-                ui.add_space(((ui.available_width() - 4.0 * w - 12.0) / 2.0).max(0.0));
-                if tool_btn(ui, "drag-hand-gesture", "Pan", w, self.mode == Mode::Pan, p).on_hover_text("Pan (P)").clicked() {
+                ui.add_space(((ui.available_width() - 10.0 * sz - 18.0) / 2.0).max(0.0));
+                ui.spacing_mut().item_spacing.x = 2.0;
+                if icon_btn(ui, "drag-hand-gesture", sz, self.mode == Mode::Pan, p).on_hover_text("Pan (P)").clicked() {
                     self.mode = Mode::Pan;
                 }
-                if tool_btn(ui, "select-window", "Window", w, self.mode == Mode::Win, p).on_hover_text("Zoom window (W)").clicked() {
+                if icon_btn(ui, "select-window", sz, self.mode == Mode::Win, p).on_hover_text("Zoom window (W)").clicked() {
                     self.mode = if self.mode == Mode::Win { Mode::Pan } else { Mode::Win };
                 }
-                if tool_btn(ui, "expand", "Zoom fit", w, false, p).on_hover_text("Zoom extents (E / Home)").clicked() {
+                if icon_btn(ui, "expand", sz, false, p).on_hover_text("Zoom extents (E / Home)").clicked() {
                     self.fit = true;
                 }
-                if tool_btn(ui, "map", "Layers", w, self.layer > 0, p).on_hover_text("Map").clicked() {
+                if icon_btn(ui, "map", sz, self.layer > 0, p).on_hover_text("Map").clicked() {
                     self.layer = (self.layer + 1) % map::LAYERS.len();
-                    cfg_set("map", self.layer);
                     let ready = self.data.as_ref().is_some_and(|d| d.geo || self.proj.is_some() || (d.bbox.0.abs().max(d.bbox.1.abs()) <= 180.0 && d.bbox.2.abs().max(d.bbox.3.abs()) <= 90.0));
                     if self.layer > 0 && !ready {
                         self.toast(ui.ctx(), "Choose your source CRS in Settings to see the map.", true);
@@ -1742,28 +1924,35 @@ impl App {
                         self.toast(ui.ctx(), format!("Map: {}", map::LAYERS[self.layer]), false);
                     }
                 }
-            });
-            let sz = 36.0;
-            ui.horizontal(|ui| {
-                ui.add_space(((ui.available_width() - 5.0 * sz - 16.0) / 2.0).max(0.0));
                 if icon_btn(ui, "zoom-in", sz, false, p).on_hover_text("Zoom in (+)").clicked() {
                     self.sc *= 1.4;
                 }
                 if icon_btn(ui, "zoom-out", sz, false, p).on_hover_text("Zoom out (-)").clicked() {
                     self.sc /= 1.4;
                 }
+                if icon_btn(ui, "page", sz, self.dxf.is_some(), p).on_hover_text("Add DXF").clicked() {
+                    if self.dxf.is_some() {
+                        self.dxf_panel = !self.dxf_panel;
+                        self.show_opts = false;
+                    } else {
+                        self.adding_dxf = true;
+                        crate::pick_file();
+                    }
+                }
                 if icon_btn(ui, "view-grid", sz, self.o.grid, p).on_hover_text("Grid (G)").clicked() {
                     self.o.grid = !self.o.grid;
                 }
                 if icon_btn(ui, "eye", sz, self.show_opts, p).on_hover_text("Display options").clicked() {
                     self.show_opts = !self.show_opts;
+                    self.dxf_panel = false;
                 }
                 if icon_btn(ui, "nav-arrow-down", sz, false, p).on_hover_text("Hide toolbar").clicked() {
                     self.bar = false;
+                    self.dxf_panel = false;
                     self.show_opts = false;
                 }
             });
-            let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 18.0), Sense::hover());
+            let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 16.0), Sense::hover());
             ui.painter().text(line.center(), Align2::CENTER_CENTER, readout, FontId::new(12.0, FontFamily::Proportional), p.muted);
         });
     }
@@ -1909,6 +2098,7 @@ impl eframe::App for App {
                     self.canvas(ui, p);
                     self.my_dot(ui, p);
                 });
+                self.dxf_layers(&ctx, p);
                 if self.show_opts {
                     self.options(&ctx, p);
                 } else {
