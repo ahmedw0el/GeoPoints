@@ -15,6 +15,7 @@ enum Page {
     Plan,
     Settings,
     About,
+    WhatsNew,
     File,
     Review,
 }
@@ -59,8 +60,8 @@ fn setup_fonts(ctx: &Context) {
     let mut f = egui::FontDefinitions::default();
     f.font_data.clear();
     f.families.clear();
-    f.font_data.insert("ps".into(), Arc::new(egui::FontData::from_static(include_bytes!("../assets/PublicSans-Regular.ttf"))));
-    f.font_data.insert("psb".into(), Arc::new(egui::FontData::from_static(include_bytes!("../assets/PublicSans-SemiBold.ttf"))));
+    f.font_data.insert("ps".into(), Arc::new(egui::FontData::from_static(include_bytes!("../assets/GoogleSansFlex-Regular.ttf"))));
+    f.font_data.insert("psb".into(), Arc::new(egui::FontData::from_static(include_bytes!("../assets/GoogleSansFlex-Title.ttf"))));
     f.font_data.insert("ar".into(), Arc::new(egui::FontData::from_static(include_bytes!("../assets/NotoSansArabic-Regular.ttf"))));
     f.families.insert(FontFamily::Proportional, vec!["ps".into(), "ar".into()]);
     f.families.insert(FontFamily::Monospace, vec!["ps".into(), "ar".into()]);
@@ -286,13 +287,22 @@ fn seed(i: usize, hue: f32) -> Color32 {
 }
 
 fn head(ui: &mut Ui, t: &str, p: Pal) {
-    ui.add_space(20.0);
-    ui.label(RichText::new(t).font(FontId::new(20.0, bold())).color(p.accent));
-    ui.add_space(6.0);
+    ui.add_space(22.0);
+    ui.horizontal(|ui| {
+        ui.add_space(4.0);
+        ui.label(RichText::new(t).font(FontId::new(17.0, bold())).color(p.accent));
+    });
+    ui.add_space(8.0);
 }
 
-fn group(p: Pal) -> Frame {
-    Frame::new().fill(p.card).corner_radius(20.0).inner_margin(16.0)
+/// Corners of an item in a grouped list: large outside, small between items.
+fn corners(first: bool, last: bool) -> egui::CornerRadius {
+    let (t, b) = (if first { 24 } else { 4 }, if last { 24 } else { 4 });
+    egui::CornerRadius { nw: t, ne: t, sw: b, se: b }
+}
+
+fn group(p: Pal, first: bool, last: bool) -> Frame {
+    Frame::new().fill(p.card).corner_radius(corners(first, last)).inner_margin(16.0)
 }
 
 /// Connected button group: the selected segment becomes fully round.
@@ -312,16 +322,42 @@ fn segmented(ui: &mut Ui, items: &[&str], sel: usize, p: Pal) -> Option<usize> {
     out
 }
 
-fn row(ui: &mut Ui, title: &str, sub: &str, switch: Option<bool>, p: Pal) -> bool {
-    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 68.0), Sense::click());
+#[derive(Clone, Copy)]
+enum Tail {
+    None,
+    Chevron,
+    Switch(bool),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn row(ui: &mut Ui, ic: &str, title: &str, sub: &str, tail: Tail, first: bool, last: bool, p: Pal) -> bool {
+    let w = ui.available_width();
+    let right = match tail {
+        Tail::None => 16.0,
+        Tail::Chevron => 48.0,
+        Tail::Switch(_) => 80.0,
+    };
+    let g = ui.painter().layout(sub.to_owned(), FontId::new(13.0, FontFamily::Proportional), p.muted, w - 72.0 - right);
+    let h = (g.size().y + 50.0).max(72.0);
+    let (r, resp) = ui.allocate_exact_size(vec2(w, h), Sense::click());
     let pt = ui.painter();
-    pt.rect_filled(r, if resp.is_pointer_button_down_on() { 34.0 } else { 20.0 }, p.card);
-    pt.text(r.left_center() + vec2(16.0, -10.0), Align2::LEFT_CENTER, title, FontId::new(16.0, bold()), p.text);
-    pt.text(r.left_center() + vec2(16.0, 12.0), Align2::LEFT_CENTER, sub, FontId::new(13.0, FontFamily::Proportional), p.muted);
-    if let Some(on) = switch {
-        let s = Rect::from_center_size(r.right_center() - vec2(42.0, 0.0), vec2(52.0, 32.0));
-        pt.rect(s, 16.0, if on { p.accent } else { p.bg }, Stroke::new(2.0, if on { p.accent } else { p.muted }), StrokeKind::Inside);
-        pt.circle_filled(pos2(if on { s.max.x - 16.0 } else { s.min.x + 16.0 }, s.center().y), if on { 12.0 } else { 8.0 }, if on { p.on } else { p.muted });
+    let down = !matches!(tail, Tail::None) && resp.is_pointer_button_down_on();
+    pt.rect_filled(r, if down { corners(true, true) } else { corners(first, last) }, p.card);
+    let c = pos2(r.min.x + 36.0, r.center().y);
+    pt.circle_filled(c, 20.0, p.card.lerp_to_gamma(p.muted, 0.14));
+    icon(pt, ic, Rect::from_center_size(c, vec2(20.0, 20.0)), p.accent);
+    let x = r.min.x + 72.0;
+    let top = r.center().y - (22.0 + g.size().y) / 2.0;
+    pt.text(pos2(x, top + 10.0), Align2::LEFT_CENTER, title, FontId::new(16.0, bold()), p.text);
+    pt.galley(pos2(x, top + 22.0), g, p.muted);
+    match tail {
+        Tail::None => {}
+        Tail::Chevron => icon(pt, "chevron", Rect::from_center_size(r.right_center() - vec2(24.0, 0.0), vec2(18.0, 18.0)), p.muted),
+        Tail::Switch(on) => {
+            let s = Rect::from_center_size(r.right_center() - vec2(42.0, 0.0), vec2(52.0, 32.0));
+            pt.rect(s, 16.0, if on { p.accent } else { p.bg }, Stroke::new(2.0, if on { p.accent } else { p.muted }), StrokeKind::Inside);
+            pt.circle_filled(pos2(if on { s.max.x - 16.0 } else { s.min.x + 16.0 }, s.center().y), if on { 12.0 } else { 8.0 }, if on { p.on } else { p.muted });
+        }
     }
     resp.clicked()
 }
@@ -417,6 +453,10 @@ fn list_item(ui: &mut Ui, ic: &str, name: &str, p: Pal) -> Option<Act> {
 const MARKS: [f32; 4] = [3.0, 4.0, 6.0, 8.0];
 
 const LOG: &[(&str, &str, &[&str])] = &[
+    ("v0.18", "New Settings look", &[
+        "Google Sans Flex typeface.",
+        "Settings uses Material 3 grouped lists with a new App information section: What's New, About and Version.",
+    ]),
     ("v0.17", "Recent list, file menu and new icons", &[
         "The top bar on Home shows Recent on the left, without the logo and app name.",
         "The + button is now a Material 3 Expressive floating action button.",
@@ -745,7 +785,7 @@ impl App {
             } else if self.page == Page::File && self.dir != crate::files_root() {
                 self.dir.pop();
                 self.files = None;
-            } else if self.page == Page::About {
+            } else if matches!(self.page, Page::About | Page::WhatsNew) {
                 self.page = Page::Settings;
             } else if self.sel.is_some() && self.page == Page::Plan {
                 self.sel = None;
@@ -761,6 +801,7 @@ impl App {
             Page::Plan => self.data.as_ref().map_or("Plan view".into(), |d| d.name.clone()),
             Page::Settings => "Settings".into(),
             Page::About => "About".into(),
+            Page::WhatsNew => "What's New".into(),
             Page::Review => "Points review".into(),
             Page::File => "File".into(),
         };
@@ -783,16 +824,20 @@ impl App {
                             self.page = Page::Review;
                         }
                     } else {
-                        if self.page == Page::File && self.dir != crate::files_root() {
+                        if matches!(self.page, Page::About | Page::WhatsNew) || self.page == Page::File && self.dir != crate::files_root() {
                             let (r, resp) = ui.allocate_exact_size(vec2(44.0, 44.0), Sense::click());
                             icon(ui.painter(), "back", r.shrink(10.0), p.text);
                             if resp.on_hover_text("Back").clicked() {
-                                self.dir.pop();
-                                self.files = None;
+                                if self.page == Page::File {
+                                    self.dir.pop();
+                                    self.files = None;
+                                } else {
+                                    self.page = Page::Settings;
+                                }
                                 ui.ctx().request_repaint();
                             }
                         }
-                        ui.add(egui::Label::new(RichText::new(rtl(&title)).font(FontId::new(17.0, bold()))).truncate());
+                        ui.add(egui::Label::new(RichText::new(rtl(&title)).font(FontId::new(if self.page == Page::File { 17.0 } else { 24.0 }, bold()))).truncate());
                     }
                 });
             });
@@ -926,7 +971,7 @@ impl App {
                     ui.set_width(cw);
                     ui.spacing_mut().item_spacing.y = 3.0;
                     head(ui, "Defaults", p);
-                    group(p).show(ui, |ui| {
+                    group(p, true, true).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.label(RichText::new("Source coordinate system").font(FontId::new(16.0, bold())));
                         let cur = CRS_LIST.iter().find(|(k, _)| *k == self.crs_sel).map_or("", |(_, t)| *t);
@@ -959,7 +1004,7 @@ impl App {
                         }
                     });
                     head(ui, "Appearance", p);
-                    group(p).show(ui, |ui| {
+                    group(p, true, false).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         preview(ui, p);
                         ui.add_space(12.0);
@@ -969,7 +1014,7 @@ impl App {
                             cfg_set("mode", i);
                         }
                     });
-                    group(p).show(ui, |ui| {
+                    group(p, false, false).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.label(format!("App theme: {}", THEMES[self.col]));
                         ui.horizontal_wrapped(|ui| {
@@ -996,7 +1041,7 @@ impl App {
                             }
                         }
                     });
-                    group(p).show(ui, |ui| {
+                    group(p, false, false).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.label("Plan background");
                         if let Some(i) = segmented(ui, &["Theme", "Black", "White"], self.back, p) {
@@ -1004,21 +1049,26 @@ impl App {
                             cfg_set("back", i);
                         }
                     });
-                    if row(ui, "AMOLED mode", "Pure black in dark mode", Some(self.amoled), p) {
+                    if row(ui, "settings", "AMOLED mode", "Pure black in dark mode", Tail::Switch(self.amoled), false, true, p) {
                         self.amoled = !self.amoled;
                         self.applied = None;
                         cfg_set("amoled", self.amoled as u8);
                     }
                     head(ui, "Other", p);
-                    if row(ui, "System", "Android app info and permissions", None, p) {
+                    if row(ui, "phone", "System", "Android app info and permissions", Tail::Chevron, true, false, p) {
                         crate::open_system();
                     }
-                    if row(ui, "Reset all settings", "Recent files are kept", None, p) {
+                    if row(ui, "restore", "Reset all settings", "Recent files are kept", Tail::Chevron, false, true, p) {
                         self.confirm = true;
                     }
-                    if row(ui, "About", "Version and What's new", None, p) {
+                    head(ui, "App information", p);
+                    if row(ui, "sparkle", "What's New", &format!("See the latest features and fixes in v{VERSION}"), Tail::Chevron, true, false, p) {
+                        self.page = Page::WhatsNew;
+                    }
+                    if row(ui, "help", "About", "Developed by Eng. Ahmed Wael", Tail::Chevron, false, false, p) {
                         self.page = Page::About;
                     }
+                    row(ui, "info", "Version", &format!("v{VERSION}"), Tail::None, false, true, p);
                     ui.add_space(24.0);
                 });
             });
@@ -1154,7 +1204,7 @@ impl App {
                 let c = Rect::from_min_size(pos2(x + i as f32 * w, r.min.y), vec2(w, 72.0));
                 let on = match self.page {
                     Page::Plan | Page::Review => pg == Page::File,
-                    Page::About => pg == Page::Settings,
+                    Page::About | Page::WhatsNew => pg == Page::Settings,
                     x => x == pg,
                 };
                 let resp = ui.interact(c, Id::new(("nav", i)), Sense::click());
@@ -1188,28 +1238,40 @@ impl App {
                         logo(ui.painter(), r);
                         ui.label(RichText::new("GeoPoints").font(FontId::new(24.0, bold())));
                         ui.label(RichText::new(format!("Version {VERSION}")).color(p.muted));
-                        ui.label(RichText::new("Designed by Eng. Ahmed Wael").font(FontId::new(15.0, bold())).color(p.accent));
+                        ui.label(RichText::new("Developed by Eng. Ahmed Wael").font(FontId::new(15.0, bold())).color(p.accent));
                         ui.label(RichText::new("Plot survey points on a plan from a simple text, CSV or KML file.").color(p.muted));
                         ui.label(RichText::new("Pick your coordinate system once in Settings. Points are normalized to WGS84 (EPSG:4326).").size(13.0).color(p.muted));
                     });
                     section(ui, "Credits", p);
                     card(p).show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.label(RichText::new("100% Rust: egui for the interface, proj4rs for projections. Typeface: Public Sans. Icons: Material Symbols.").color(p.muted));
+                        ui.label(RichText::new("100% Rust: egui for the interface, proj4rs for projections. Typeface: Google Sans Flex. Icons: Material Symbols.").color(p.muted));
                     });
-                    section(ui, "What's new", p);
-                    for (v, t, items) in LOG {
-                        card(p).show(ui, |ui| {
+                    ui.add_space(30.0);
+                });
+            });
+        });
+    }
+
+    fn whats_new(&mut self, ui: &mut Ui, p: Pal) {
+        scroll(ui, "whatsnew", |ui| {
+            let w = ui.available_width();
+            let cw = (w - 32.0).min(700.0);
+            ui.horizontal_top(|ui| {
+                ui.add_space(((w - cw) / 2.0).max(0.0));
+                ui.vertical(|ui| {
+                    ui.set_width(cw);
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    ui.add_space(16.0);
+                    for (i, (v, t, items)) in LOG.iter().enumerate() {
+                        group(p, i == 0, i + 1 == LOG.len()).show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(*v).font(FontId::new(16.0, bold())));
-                                ui.label(RichText::new(*t).color(p.muted));
-                            });
+                            ui.label(RichText::new(*v).font(FontId::new(16.0, bold())).color(p.accent));
+                            ui.label(RichText::new(*t).font(FontId::new(15.0, bold())));
                             for i in items.iter() {
                                 ui.label(RichText::new(format!("\u{2022}  {i}")).size(13.5).color(p.muted));
                             }
                         });
-                        ui.add_space(4.0);
                     }
                     ui.add_space(30.0);
                 });
@@ -1791,6 +1853,7 @@ impl eframe::App for App {
             Page::Home => self.home(ui, p),
             Page::Settings => self.settings(ui, p),
             Page::About => self.about(ui, p),
+            Page::WhatsNew => self.whats_new(ui, p),
             Page::File => self.file_page(ui, p),
             Page::Plan => {
                 if self.data.is_none() {

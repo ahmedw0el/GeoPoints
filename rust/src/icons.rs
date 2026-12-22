@@ -1,5 +1,11 @@
 // Material Symbols Rounded (Apache 2.0), 96x96 alpha masks.
 pub const ICONS: &[(&str, &[u8])] = &[
+    ("sparkle", include_bytes!("../assets/icons/sparkle.a8")),
+    ("help", include_bytes!("../assets/icons/help.a8")),
+    ("info", include_bytes!("../assets/icons/info.a8")),
+    ("phone", include_bytes!("../assets/icons/phone.a8")),
+    ("restore", include_bytes!("../assets/icons/restore.a8")),
+    ("chevron", include_bytes!("../assets/icons/chevron.a8")),
     ("home", include_bytes!("../assets/icons/home.a8")),
     ("page", include_bytes!("../assets/icons/page.a8")),
     ("settings", include_bytes!("../assets/icons/settings.a8")),
