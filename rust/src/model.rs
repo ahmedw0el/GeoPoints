@@ -13,7 +13,37 @@ pub struct Data {
     pub pts: Vec<Pt>,
     pub skipped: usize,
     pub geo: bool,
+    /// Columns are P,N,E (otherwise P,E,N).
+    pub north_first: bool,
+    /// The column order came from the file's header row.
+    pub from_header: bool,
     pub bbox: (f64, f64, f64, f64),
+}
+
+/// Column order for files without a header row.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Order {
+    Auto,
+    Penzd,
+    Pnezd,
+}
+
+/// (coordinates, skipped lines, degrees, north first, taken from header)
+type Parsed = (Vec<Pt>, usize, bool, bool, bool);
+
+/// True when the values can only be read as P,N,E. When in doubt the answer is false (P,E,N).
+fn detect_north_first<'a>(lines: impl Iterator<Item = &'a str>) -> bool {
+    let (mut big, mut lat, mut rows) = (true, true, 0);
+    for line in lines {
+        let c = split_n(line, delim(line), 4);
+        let (Some(a), Some(b)) = (c.get(1).and_then(|v| num(v)), c.get(2).and_then(|v| num(v))) else { continue };
+        rows += 1;
+        // Projected grids such as UTM: only a northing reaches a million.
+        big &= a.abs() >= 1e6 && b.abs() < 1e6;
+        // Degrees: only a longitude goes past 90.
+        lat &= a.abs() <= 90.0 && b.abs() > 90.0 && b.abs() <= 180.0;
+    }
+    rows > 0 && (big || lat)
 }
 
 pub const CRS_LIST: &[(&str, &str)] = &[
@@ -109,16 +139,29 @@ fn split_n(line: &str, dl: Option<char>, n: usize) -> Vec<&str> {
 }
 
 fn find(h: &[&str], keys: &[&str]) -> Option<usize> {
-    h.iter().position(|c| keys.iter().any(|k| c.eq_ignore_ascii_case(k)))
+    // "Northing (m)" and "E[m]" count as "Northing" and "E".
+    h.iter().position(|c| {
+        let c = c.split(['(', '[']).next().unwrap_or("").trim();
+        keys.iter().any(|k| c.eq_ignore_ascii_case(k))
+    })
 }
 
-fn parse_text(s: &str) -> (Vec<Pt>, usize, bool) {
+fn parse_text(s: &str, order: Order) -> Parsed {
     let mut out = Vec::with_capacity(s.len() / 30);
     let mut skip = 0;
     let (mut ip, mut ie, mut inn) = (Some(0usize), 1usize, 2usize);
     let (mut iz, mut id) = (None::<usize>, None::<usize>);
     let (mut hdr, mut geo, mut first) = (false, false, true);
-    for line in s.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+    let mut from_header = false;
+    let rows = || s.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#'));
+    let north_first = match order {
+        Order::Auto => detect_north_first(rows()),
+        o => o == Order::Pnezd,
+    };
+    if north_first {
+        (ie, inn) = (2, 1);
+    }
+    for line in rows() {
         let dl = delim(line);
         if first {
             first = false;
@@ -126,8 +169,17 @@ fn parse_text(s: &str) -> (Vec<Pt>, usize, bool) {
             if h.iter().all(|c| num(c).is_none()) {
                 hdr = true;
                 ip = find(&h, &["p", "point", "id", "name", "no", "pt", "number"]);
-                ie = find(&h, &["e", "east", "easting", "x", "lon", "lng", "long", "longitude"]).unwrap_or(1);
-                inn = find(&h, &["n", "north", "northing", "y", "lat", "latitude"]).unwrap_or(2);
+                let east = find(&h, &["e", "east", "easting", "x", "lon", "lng", "long", "longitude"]);
+                let north = find(&h, &["n", "north", "northing", "y", "lat", "latitude"]);
+                from_header = east.is_some() || north.is_some();
+                // If the header names only one of the two, the other is the remaining coordinate column.
+                let other = |i: usize| if i == 1 { 2 } else { 1 };
+                (ie, inn) = match (east, north) {
+                    (Some(e), Some(n)) => (e, n),
+                    (Some(e), None) => (e, other(e)),
+                    (None, Some(n)) => (other(n), n),
+                    (None, None) => (ie, inn),
+                };
                 iz = find(&h, &["z", "elev", "elevation", "h", "height", "alt"]);
                 id = find(&h, &["d", "desc", "description", "code", "note", "notes"]);
                 geo = h.get(ie).map_or(false, |c| ["lon", "lng", "long", "longitude"].iter().any(|k| c.eq_ignore_ascii_case(k)));
@@ -163,7 +215,8 @@ fn parse_text(s: &str) -> (Vec<Pt>, usize, bool) {
             _ => skip += 1,
         }
     }
-    (out, skip, geo)
+    let north_first = if from_header { inn < ie } else { north_first };
+    (out, skip, geo, north_first, from_header)
 }
 
 fn tag<'a>(s: &'a str, t: &str) -> Option<&'a str> {
@@ -185,7 +238,7 @@ fn clean(s: &str) -> String {
         .to_string()
 }
 
-fn parse_kml(s: &str) -> (Vec<Pt>, usize, bool) {
+fn parse_kml(s: &str) -> Parsed {
     let (mut out, mut skip) = (Vec::new(), 0);
     for pm in s.split("<Placemark").skip(1) {
         let pm = pm.split("</Placemark>").next().unwrap_or("");
@@ -207,14 +260,14 @@ fn parse_kml(s: &str) -> (Vec<Pt>, usize, bool) {
             }
         }
     }
-    (out, skip, true)
+    (out, skip, true, false, true)
 }
 
-pub fn load(name: &str, bytes: &[u8]) -> Result<Data, String> {
+pub fn load(name: &str, bytes: &[u8], order: Order) -> Result<Data, String> {
     let text = crate::text::decode(bytes);
     let text = text.trim_start_matches('\u{feff}');
     let kml = name.rsplit('.').next().map_or(false, |e| e.eq_ignore_ascii_case("kml"));
-    let (pts, skipped, geo) = if kml { parse_kml(text) } else { parse_text(text) };
+    let (pts, skipped, geo, north_first, from_header) = if kml { parse_kml(text) } else { parse_text(text, order) };
     if pts.is_empty() {
         return Err("No points found in this file".into());
     }
@@ -225,7 +278,7 @@ pub fn load(name: &str, bytes: &[u8]) -> Result<Data, String> {
         b.2 = b.2.min(p.n);
         b.3 = b.3.max(p.n);
     }
-    Ok(Data { name: name.to_string(), pts, skipped, geo, bbox: b })
+    Ok(Data { name: name.to_string(), pts, skipped, geo, north_first, from_header, bbox: b })
 }
 
 #[cfg(test)]
@@ -233,25 +286,25 @@ mod tests {
     use super::*;
     #[test]
     fn penzd() {
-        let d = load("a.txt", b"1,634351.571,816019.198,18.226,AS,x\n").unwrap();
+        let d = load("a.txt", b"1,634351.571,816019.198,18.226,AS,x\n", Order::Auto).unwrap();
         let p = &d.pts[0];
         assert_eq!((p.p.as_str(), p.e, p.n, p.z, p.d.as_str()), ("1", 634351.571, 816019.198, 18.226, "AS,x"));
     }
     #[test]
     fn pend_and_ws() {
-        let d = load("a.txt", b"1,10,20,Great Pyramid\n2 11 21 Sphinx head\n3 12 22 5.5 desc here").unwrap();
+        let d = load("a.txt", b"1,10,20,Great Pyramid\n2 11 21 Sphinx head\n3 12 22 5.5 desc here", Order::Auto).unwrap();
         assert_eq!((d.pts[0].e, d.pts[0].z, d.pts[0].d.as_str()), (10.0, 0.0, "Great Pyramid"));
         assert_eq!((d.pts[1].n, d.pts[1].d.as_str()), (21.0, "Sphinx head"));
         assert_eq!((d.pts[2].z, d.pts[2].d.as_str()), (5.5, "desc here"));
     }
     #[test]
     fn header() {
-        let d = load("a.csv", b"P,N,E,Z,D\n1,200,100,5,abc").unwrap();
+        let d = load("a.csv", b"P,N,E,Z,D\n1,200,100,5,abc", Order::Auto).unwrap();
         assert_eq!((d.pts[0].e, d.pts[0].n, d.pts[0].z, d.pts[0].d.as_str()), (100.0, 200.0, 5.0, "abc"));
     }
     #[test]
     fn kml() {
-        let d = load("a.kml", b"<kml><Placemark><name>A</name><description><![CDATA[hi]]></description><Point><coordinates>31.1,29.9,10</coordinates></Point></Placemark></kml>").unwrap();
+        let d = load("a.kml", b"<kml><Placemark><name>A</name><description><![CDATA[hi]]></description><Point><coordinates>31.1,29.9,10</coordinates></Point></Placemark></kml>", Order::Auto).unwrap();
         assert_eq!((d.pts[0].p.as_str(), d.pts[0].e, d.pts[0].n, d.pts[0].z, d.pts[0].d.as_str()), ("A", 31.1, 29.9, 10.0, "hi"));
     }
     #[test]
@@ -261,5 +314,28 @@ mod tests {
         let (lon, lat) = to_wgs84(s.as_ref(), &w, false, 320140.0, 3318000.0).unwrap();
         assert!((lon - 31.13).abs() < 0.05 && (lat - 29.98).abs() < 0.05, "{lon} {lat}");
         assert!(proj_for("EPSG:22992").unwrap().is_some());
+    }
+    #[test]
+    fn pnezd() {
+        let txt = b"1,816019.198,634351.571,18.226,AS\n";
+        // Egypt belt values look alike, so the chosen order decides.
+        let d = load("a.txt", txt, Order::Pnezd).unwrap();
+        assert_eq!((d.pts[0].e, d.pts[0].n, d.north_first), (634351.571, 816019.198, true));
+        let d = load("a.txt", txt, Order::Auto).unwrap();
+        assert!(!d.north_first);
+    }
+    #[test]
+    fn auto_order() {
+        let utm = load("a.txt", b"1,3318000,320140,5\n2 3318010 320150 6", Order::Auto).unwrap();
+        assert_eq!((utm.pts[0].e, utm.pts[0].n), (320140.0, 3318000.0));
+        let utm = load("a.txt", b"1,320140,3318000,5", Order::Auto).unwrap();
+        assert_eq!((utm.pts[0].e, utm.pts[0].n), (320140.0, 3318000.0));
+        let deg = load("a.txt", b"1,29.9,131.1", Order::Auto).unwrap();
+        assert_eq!((deg.pts[0].e, deg.pts[0].n), (131.1, 29.9));
+    }
+    #[test]
+    fn header_beats_choice() {
+        let d = load("a.csv", b"P,Northing (m),Easting (m),Z\n1,200,100,5", Order::Penzd).unwrap();
+        assert_eq!((d.pts[0].e, d.pts[0].n, d.from_header, d.north_first), (100.0, 200.0, true, true));
     }
 }

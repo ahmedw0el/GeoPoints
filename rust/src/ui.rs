@@ -1,5 +1,5 @@
 #![allow(deprecated)]
-use crate::{icons, map, model::*, text::rtl, BACK, CTX, HOME, INBOX};
+use crate::{icons, map, model::*, text::rtl, BACK, CTX, EDITED, HOME, INBOX};
 use eframe::egui::{
     self, pos2, vec2, Align, Align2, Color32, Context, FontFamily, FontId, Frame, Id, Layout, Margin, Pos2, Rect, RichText,
     Sense, Shape, Stroke, StrokeKind, Ui,
@@ -161,36 +161,56 @@ fn big_btn(ui: &mut Ui, ic: &str, text: &str, p: Pal) -> egui::Response {
 struct Scroll {
     offset: f32,
     max: f32,
-    vel: f32,
     dragging: bool,
+    flinging: bool,
+    pass: u64,
     area: Option<Rect>,
 }
 
-/// Vertical scroll area with its own touch drag and fling; never scrolls past the content.
-fn scroll(ui: &mut Ui, salt: &str, speed: f32, add: impl FnOnce(&mut Ui)) {
+/// Vertical scroll area: the content follows the finger 1:1, and after release Android's own
+/// fling curve (OverScroller, run in Kotlin) moves it. It never scrolls past the content.
+fn scroll(ui: &mut Ui, salt: &str, add: impl FnOnce(&mut Ui)) {
     let id = ui.id().with(salt);
     let mut s: Scroll = ui.data(|d| d.get_temp(id)).unwrap_or_default();
-    let (down, start, delta, vel, dt, decided) = ui.input(|i| (i.pointer.primary_down(), i.pointer.press_origin(), i.pointer.delta().y, i.pointer.velocity().y, i.stable_dt.min(0.05), i.pointer.is_decidedly_dragging()));
+    let (down, start, delta, vel, decided) = ui.input(|i| (i.pointer.primary_down(), i.pointer.press_origin(), i.pointer.delta().y, i.pointer.velocity().y, i.pointer.is_decidedly_dragging()));
+    let ppp = ui.ctx().pixels_per_point();
+    let pass = ui.ctx().cumulative_pass_nr();
+    // A fling does not survive leaving the page.
+    if pass > s.pass + 1 {
+        s.flinging = false;
+        s.dragging = false;
+    }
+    s.pass = pass;
     let mut moved = false;
     if down {
-        s.vel = 0.0;
+        // Touching the screen catches a moving list.
+        if s.flinging {
+            crate::stop_fling();
+            s.flinging = false;
+        }
         if decided && start.zip(s.area).is_some_and(|(p, a)| a.contains(p)) {
             // Include the distance travelled before the drag was recognised.
             let first = if s.dragging { delta } else { ui.input(|i| i.pointer.interact_pos().map_or(0.0, |p| p.y - start.map_or(p.y, |o| o.y))) };
-            s.offset -= first * speed;
+            s.offset -= first;
             s.dragging = true;
             moved = true;
         }
     } else {
         if s.dragging {
-            s.vel = vel * speed;
             s.dragging = false;
+            if vel.abs() > 50.0 {
+                s.flinging = crate::start_fling(s.offset * ppp, -vel * ppp, s.max * ppp);
+            }
         }
-        if s.vel.abs() > 30.0 {
-            s.offset -= s.vel * dt;
-            s.vel *= (-2.0 * dt).exp();
-            moved = true;
-            ui.ctx().request_repaint();
+        if s.flinging {
+            match crate::fling_step() {
+                Some(y) => {
+                    s.offset = y / ppp;
+                    moved = true;
+                    ui.ctx().request_repaint();
+                }
+                None => s.flinging = false,
+            }
         }
     }
     let mut area = egui::ScrollArea::vertical()
@@ -199,9 +219,6 @@ fn scroll(ui: &mut Ui, salt: &str, speed: f32, add: impl FnOnce(&mut Ui)) {
         .scroll_source(egui::scroll_area::ScrollSource { drag: egui::scroll_area::DragScroll::Never, ..Default::default() });
     if moved {
         s.offset = s.offset.clamp(0.0, s.max);
-        if s.offset <= 0.0 || s.offset >= s.max {
-            s.vel = 0.0;
-        }
         area = area.vertical_scroll_offset(s.offset);
     }
     let out = area.show(ui, add);
@@ -209,6 +226,20 @@ fn scroll(ui: &mut Ui, salt: &str, speed: f32, add: impl FnOnce(&mut Ui)) {
     s.max = (out.content_size.y - out.inner_rect.height()).max(0.0);
     s.area = Some(out.inner_rect);
     ui.data_mut(|d| d.insert_temp(id, s));
+}
+
+/// Read-only file lines. Only the visible rows are drawn, so big files scroll smoothly.
+fn lines_view(ui: &mut Ui, text: &str, p: Pal) {
+    const H: f32 = 20.0;
+    let total = text.lines().count();
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), total as f32 * H), Sense::hover());
+    let clip = ui.clip_rect();
+    let first = ((clip.top() - r.top()) / H).max(0.0) as usize;
+    let count = (clip.height() / H) as usize + 2;
+    let pa = ui.painter_at(r.intersect(clip));
+    for (i, l) in text.lines().enumerate().skip(first).take(count) {
+        pa.text(pos2(r.left() + 4.0, r.top() + i as f32 * H), Align2::LEFT_TOP, rtl(&l.replace('\t', "    ")), FontId::new(13.0, FontFamily::Monospace), p.text);
+    }
 }
 
 fn recent_dir() -> std::path::PathBuf {
@@ -239,6 +270,11 @@ const STYLES: [&str; 3] = ["Lines", "Dots", "Crosses"];
 const MARKS: [f32; 4] = [3.0, 4.0, 6.0, 8.0];
 
 const LOG: &[(&str, &str, &[&str])] = &[
+    ("v0.10", "Scrolling, editing and column order", &[
+        "Scrolling follows your finger, with Android's own fling. The scroll speed setting is removed.",
+        "FIXED: the file text could not be edited on Android. Edit text opens Android's own editor.",
+        "P N E Z D files: choose the column order on Points review. UTM and many degree files are detected automatically.",
+        "The custom coordinate system can now be typed on Android."]),
     ("v0.9", "Maps and Arabic", &[
         "Street and topographic map layers (needs internet and a source CRS).",
         "Arabic text, including Windows-1256 files.",
@@ -372,7 +408,8 @@ pub struct App {
     draft: Option<(String, String)>,
     recent: Vec<String>,
     bar: bool,
-    speed: f32,
+    order: Order,
+    preview: Option<String>,
     back: usize,
     layer: usize,
     tiles: map::Tiles,
@@ -387,7 +424,7 @@ impl App {
         let mut a = App {
             page: Page::Home, drawer: false, dark, applied: None, crs: "auto".into(), crs_sel: "auto".into(), custom: String::new(),
             proj: None, wgs: wgs84(), proj_err: None, data: None, sel: None, sel_wgs: None, cx: 0.0, cy: 0.0, sc: 1.0, fit: false,
-            mode: Mode::Pan, wstart: None, show_opts: false, rect: Rect::ZERO, toast: None, draft: None, recent: recent_list(), bar: true, speed: cfg_num("speed", 2.0).clamp(1.0, 4.0), back: cfg_num("back", 0.0) as usize % 3, layer: cfg_num("map", 0.0) as usize % 3, tiles: Default::default(), ins: (0.0, 0.0, 0.0, 0.0),
+            mode: Mode::Pan, wstart: None, show_opts: false, rect: Rect::ZERO, toast: None, draft: None, recent: recent_list(), bar: true, order: [Order::Auto, Order::Penzd, Order::Pnezd][cfg_num("order", 0.0) as usize % 3], preview: None, back: cfg_num("back", 0.0) as usize % 3, layer: cfg_num("map", 0.0) as usize % 3, tiles: Default::default(), ins: (0.0, 0.0, 0.0, 0.0),
             o: Opts { line: false, labels: false, desc: false, elev: false, grid: true, axis: true, scale: true, north: true, step: 0, style: 0, marker: 1 },
         };
         a.apply_crs(crs);
@@ -415,6 +452,16 @@ impl App {
         self.update_sel();
     }
 
+    fn apply_custom(&mut self) {
+        let c = self.custom.trim().to_string();
+        if c.is_empty() {
+            return;
+        }
+        let c = if c.starts_with('+') { c } else { format!("EPSG:{}", c.trim_start_matches("EPSG:")) };
+        self.apply_crs(c);
+        save_cfg(self.dark, &self.crs);
+    }
+
     fn update_sel(&mut self) {
         self.sel_wgs = match (&self.data, self.sel) {
             (Some(d), Some(i)) => to_wgs84(self.proj.as_ref(), &self.wgs, d.geo, d.pts[i].e, d.pts[i].n),
@@ -428,13 +475,14 @@ impl App {
 
     fn review(&mut self, name: String, bytes: Vec<u8>) {
         self.draft = Some((name, crate::text::decode(&bytes)));
+        self.preview = None;
         self.page = Page::Review;
         self.drawer = false;
     }
 
     fn open(&mut self, ctx: &Context) {
         let Some((name, text)) = &self.draft else { return };
-        match load(name, text.as_bytes()) {
+        match load(name, text.as_bytes(), self.order) {
             Ok(d) => {
                 let skipped = d.skipped;
                 let saved = recent_add(name, text);
@@ -463,6 +511,20 @@ impl App {
             Some(Ok((n, b))) => self.review(n, b),
             Some(Err(e)) => self.toast(ctx, e, true),
             None => {}
+        }
+        let edited = EDITED.lock().unwrap().take();
+        match edited {
+            Some((crate::EDIT_FILE, t)) => {
+                if let Some((_, text)) = &mut self.draft {
+                    *text = t;
+                    self.preview = None;
+                }
+            }
+            Some((crate::EDIT_CRS, t)) => {
+                self.custom = t.trim().to_string();
+                self.apply_custom();
+            }
+            _ => {}
         }
         for f in ctx.input(|i| i.raw.dropped_files.clone()) {
             crate::read_path(f.path());
@@ -532,9 +594,8 @@ impl App {
             ui.painter().text(c + vec2(0.0, 20.0), Align2::CENTER_CENTER, "No recent files", FontId::new(17.0, bold()), p.muted);
             ui.painter().text(c + vec2(0.0, 46.0), Align2::CENTER_CENTER, "Tap + to open a file", FontId::new(14.0, FontFamily::Proportional), p.muted);
         } else {
-            let speed = self.speed;
             let mut pick = None;
-            scroll(ui, "home", speed, |ui| {
+            scroll(ui, "home", |ui| {
                 let cw = (ui.available_width() - 24.0).min(760.0);
                 let x = (ui.available_width() - cw) / 2.0;
                 ui.add_space(8.0);
@@ -569,8 +630,7 @@ impl App {
     }
 
     fn settings(&mut self, ui: &mut Ui, p: Pal) {
-        let speed = self.speed;
-        scroll(ui, "settings", speed, |ui| {
+        scroll(ui, "settings", |ui| {
             let w = ui.available_width();
             let cw = (w - 32.0).min(640.0);
             ui.horizontal_top(|ui| {
@@ -607,17 +667,6 @@ impl App {
                             }
                         });
                     });
-                    section(ui, "Scroll speed", p);
-                    card(p).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            for v in [1.0f32, 2.0, 3.0, 4.0] {
-                                if ui.selectable_value(&mut self.speed, v, format!("{v}x")).clicked() {
-                                    cfg_set("speed", v);
-                                }
-                            }
-                        });
-                    });
                     section(ui, "Default source coordinate system", p);
                     card(p).show(ui, |ui| {
                         ui.set_width(ui.available_width());
@@ -638,12 +687,16 @@ impl App {
                             }
                         }
                         if self.crs_sel == "custom" {
-                            let r = ui.add(egui::TextEdit::singleline(&mut self.custom).desired_width(f32::INFINITY).hint_text("EPSG code (e.g. 32636) or +proj=... string"));
-                            if r.lost_focus() && !self.custom.trim().is_empty() {
-                                let c = self.custom.trim().to_string();
-                                let c = if c.starts_with('+') { c } else { format!("EPSG:{}", c.trim_start_matches("EPSG:")) };
-                                self.apply_crs(c);
-                                save_cfg(self.dark, &self.crs);
+                            if cfg!(target_os = "android") {
+                                let t = if self.custom.is_empty() { "Tap to enter an EPSG code or +proj=... string".to_string() } else { self.custom.clone() };
+                                if ui.add(egui::Button::new(t).wrap().min_size(vec2(ui.available_width(), 40.0))).clicked() {
+                                    crate::edit_text(crate::EDIT_CRS, "Coordinate system", &self.custom, true, self.dark);
+                                }
+                            } else {
+                                let r = ui.add(egui::TextEdit::singleline(&mut self.custom).desired_width(f32::INFINITY).hint_text("EPSG code (e.g. 32636) or +proj=... string"));
+                                if r.lost_focus() {
+                                    self.apply_custom();
+                                }
                             }
                         }
                         if let Some(e) = &self.proj_err {
@@ -658,8 +711,7 @@ impl App {
     }
 
     fn about(&mut self, ui: &mut Ui, p: Pal) {
-        let speed = self.speed;
-        scroll(ui, "about", speed, |ui| {
+        scroll(ui, "about", |ui| {
             let w = ui.available_width();
             let cw = (w - 32.0).min(700.0);
             ui.horizontal_top(|ui| {
@@ -700,6 +752,21 @@ impl App {
         });
     }
 
+    /// How the draft will be read: column order and the first point.
+    fn describe(&self) -> (String, bool) {
+        let Some((name, text)) = &self.draft else { return (String::new(), false) };
+        match load(name, text.as_bytes(), self.order) {
+            Ok(d) => {
+                let pt = &d.pts[0];
+                let (n, e) = (format!("North {}", pt.n), format!("East {}", pt.e));
+                let (a, b) = if d.north_first { (n, e) } else { (e, n) };
+                let by = if d.from_header { " (from header)" } else { "" };
+                (format!("Point {}:  {a},  {b}{by}", rtl(&pt.p)), d.from_header)
+            }
+            Err(e) => (e, false),
+        }
+    }
+
     fn review_ui(&mut self, ui: &mut Ui, p: Pal) {
         let ctx = ui.ctx().clone();
         let Some((name, _)) = &self.draft else {
@@ -707,27 +774,61 @@ impl App {
             return;
         };
         let name = name.clone();
+        if self.preview.is_none() {
+            let (t, header) = self.describe();
+            self.preview = Some(format!("{}{t}", if header { "H" } else { "-" }));
+        }
+        let preview = self.preview.clone().unwrap_or_default();
+        let (header, preview) = (preview.starts_with('H'), preview[1..].to_string());
+        let kml = name.to_ascii_lowercase().ends_with(".kml");
         let mut go = false;
         Frame::new().inner_margin(12.0).show(ui, |ui| {
             ui.horizontal(|ui| {
                 go = big_btn(ui, "check", "Open", p).clicked();
-                ui.add(egui::Label::new(RichText::new(name).color(p.muted)).truncate());
-            });
-            ui.add_space(4.0);
-            let speed = self.speed;
-            scroll(ui, "review", speed, |ui| {
-                if let Some((_, text)) = &mut self.draft {
-                    // Very large text would stall the editor on every frame.
-                    if text.len() <= 300_000 {
-                        ui.add(egui::TextEdit::multiline(text).code_editor().desired_width(f32::INFINITY).desired_rows(20));
-                    } else {
-                        ui.label("File is too large to edit here. Showing the first 200 lines.");
-                        for l in text.lines().take(200) {
-                            ui.label(rtl(l));
-                        }
+                if cfg!(target_os = "android") && ui.add_sized(vec2(96.0, 48.0), egui::Button::new(RichText::new("Edit text").font(FontId::new(15.0, bold())))).clicked() {
+                    if let Some((n, t)) = &self.draft {
+                        crate::edit_text(crate::EDIT_FILE, n, t, false, self.dark);
                     }
                 }
+                ui.add(egui::Label::new(RichText::new(rtl(&name)).color(p.muted)).truncate());
             });
+            if !kml {
+                if !header {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Columns").color(p.muted));
+                        for (i, (o, t)) in [(Order::Auto, "Auto"), (Order::Penzd, "P E N Z D"), (Order::Pnezd, "P N E Z D")].into_iter().enumerate() {
+                            if ui.selectable_value(&mut self.order, o, t).clicked() {
+                                cfg_set("order", i);
+                                self.preview = None;
+                            }
+                        }
+                    });
+                }
+                ui.label(RichText::new(preview).size(13.0).color(p.accent2));
+            }
+            ui.add_space(4.0);
+            if cfg!(target_os = "android") {
+                scroll(ui, "review", |ui| {
+                    if let Some((_, text)) = &self.draft {
+                        lines_view(ui, text, p);
+                    }
+                });
+            } else {
+                let mut changed = false;
+                scroll(ui, "review", |ui| {
+                    if let Some((_, text)) = &mut self.draft {
+                        // Very large text would stall the editor on every frame.
+                        if text.len() <= 300_000 {
+                            changed = ui.add(egui::TextEdit::multiline(text).code_editor().desired_width(f32::INFINITY).desired_rows(20)).changed();
+                        } else {
+                            lines_view(ui, text, p);
+                        }
+                    }
+                });
+                if changed {
+                    self.preview = None;
+                }
+            }
         });
         if go {
             self.open(&ctx);

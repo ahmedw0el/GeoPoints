@@ -22,6 +22,10 @@ type Incoming = Result<(String, Vec<u8>), String>;
 pub(crate) static INBOX: Mutex<Option<Incoming>> = Mutex::new(None);
 pub(crate) static CTX: OnceLock<egui::Context> = OnceLock::new();
 pub(crate) static CFG: OnceLock<PathBuf> = OnceLock::new();
+/// Text returned by the Android editor: (which field, text).
+pub(crate) static EDITED: Mutex<Option<(i32, String)>> = Mutex::new(None);
+pub(crate) const EDIT_FILE: i32 = 0;
+pub(crate) const EDIT_CRS: i32 = 1;
 pub(crate) static BACK: AtomicBool = AtomicBool::new(false);
 pub(crate) static HOME: AtomicBool = AtomicBool::new(true);
 /// System bar / cutout / keyboard insets in physical pixels: left, top, right, bottom.
@@ -31,6 +35,34 @@ pub(crate) static INSETS: [AtomicI32; 4] = [AtomicI32::new(0), AtomicI32::new(0)
 pub(crate) fn set_bars(light: bool) {
     #[cfg(target_os = "android")]
     android::call_bool("setLightBars", light);
+}
+
+#[allow(unused_variables)]
+pub(crate) fn edit_text(kind: i32, title: &str, text: &str, single_line: bool, dark: bool) {
+    #[cfg(target_os = "android")]
+    android::edit(kind, title, text, single_line, dark);
+}
+
+/// Starts a fling; positions are in physical pixels. False where there is none (desktop).
+#[allow(unused_variables)]
+pub(crate) fn start_fling(y: f32, velocity: f32, max: f32) -> bool {
+    #[cfg(target_os = "android")]
+    return android::fling(y as i32, velocity as i32, max as i32);
+    #[cfg(not(target_os = "android"))]
+    false
+}
+
+/// Current fling position, or None once it has finished.
+pub(crate) fn fling_step() -> Option<f32> {
+    #[cfg(target_os = "android")]
+    return android::fling_step();
+    #[cfg(not(target_os = "android"))]
+    None
+}
+
+pub(crate) fn stop_fling() {
+    #[cfg(target_os = "android")]
+    android::stop_fling();
 }
 
 pub(crate) fn post(r: Incoming) {
@@ -108,16 +140,49 @@ pub(crate) mod android {
 
     pub static APP: OnceLock<android_activity::AndroidApp> = OnceLock::new();
 
-    fn call(method: &str, sig: &str, args: &[JValue]) -> Result<(), String> {
+    fn call(method: &str, sig: &str, args: &[JValue]) -> Result<i32, String> {
         let app = APP.get().ok_or("app not ready")?;
         let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) }.map_err(|e| e.to_string())?;
-        let mut env = vm.attach_current_thread().map_err(|e| e.to_string())?;
+        // Stays attached: flinging calls in here every frame.
+        let mut env = vm.attach_current_thread_permanently().map_err(|e| e.to_string())?;
         let act = unsafe { JObject::from_raw(app.activity_as_ptr().cast()) };
         let r = env.call_method(&act, method, sig, args);
         if env.exception_check().unwrap_or(false) {
             let _ = env.exception_clear();
         }
-        r.map(|_| ()).map_err(|e| e.to_string())
+        // Zero for void methods.
+        r.map(|v| v.i().unwrap_or(0)).map_err(|e| e.to_string())
+    }
+
+    pub fn fling(y: i32, velocity: i32, max: i32) -> bool {
+        call("fling", "(III)V", &[JValue::Int(y), JValue::Int(velocity), JValue::Int(max)]).is_ok()
+    }
+
+    pub fn fling_step() -> Option<f32> {
+        call("flingStep", "()I", &[]).ok().filter(|y| *y >= 0).map(|y| y as f32)
+    }
+
+    pub fn stop_fling() {
+        let _ = call("stopFling", "()V", &[]);
+    }
+
+    pub fn edit(kind: i32, title: &str, text: &str, single_line: bool, dark: bool) {
+        let Some(app) = APP.get() else { return };
+        let Ok(vm) = (unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) }) else { return };
+        let Ok(mut env) = vm.attach_current_thread() else { return };
+        let r = env.with_local_frame(8, |env| -> Result<(), jni::errors::Error> {
+            let (h, t) = (env.new_string(title)?, env.new_string(text)?);
+            let act = unsafe { JObject::from_raw(app.activity_as_ptr().cast()) };
+            let args = [JValue::Int(kind), JValue::Object(&h), JValue::Object(&t), JValue::Bool(single_line as jboolean), JValue::Bool(dark as jboolean)];
+            env.call_method(&act, "editText", "(ILjava/lang/String;Ljava/lang/String;ZZ)V", &args)?;
+            Ok(())
+        });
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+        }
+        if let Err(e) = r {
+            crate::post(Err(format!("Cannot open the editor: {e}")));
+        }
     }
 
     pub fn pick() {
@@ -152,6 +217,15 @@ pub(crate) mod android {
         match env.convert_byte_array(&data) {
             Ok(b) => crate::post(Ok((n, b))),
             Err(e) => crate::post(Err(e.to_string())),
+        }
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_com_geopoints_MainActivity_nativeEdited(mut env: JNIEnv, _this: JObject, kind: jint, text: JString) {
+        let Ok(t) = env.get_string(&text).map(String::from) else { return };
+        *crate::EDITED.lock().unwrap() = Some((kind, t));
+        if let Some(c) = crate::CTX.get() {
+            c.request_repaint();
         }
     }
 
