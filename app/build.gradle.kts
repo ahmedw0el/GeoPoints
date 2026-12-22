@@ -12,8 +12,8 @@ android {
         applicationId = "com.geopoints"
         minSdk = 29
         targetSdk = 34
-        versionCode = 11
-        versionName = "0.10.0"
+        versionCode = 16
+        versionName = "0.15.0"
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17

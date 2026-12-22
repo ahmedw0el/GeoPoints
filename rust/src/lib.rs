@@ -31,6 +31,60 @@ pub(crate) static HOME: AtomicBool = AtomicBool::new(true);
 /// System bar / cutout / keyboard insets in physical pixels: left, top, right, bottom.
 pub(crate) static INSETS: [AtomicI32; 4] = [AtomicI32::new(0), AtomicI32::new(0), AtomicI32::new(0), AtomicI32::new(0)];
 
+pub(crate) fn dynamic_color() -> Option<i32> {
+    #[cfg(target_os = "android")]
+    return android::get("dynamicColor").filter(|v| *v != 0);
+    #[cfg(not(target_os = "android"))]
+    None
+}
+
+pub(crate) fn system_dark() -> Option<bool> {
+    #[cfg(target_os = "android")]
+    return android::get("systemDark").map(|v| v == 1);
+    #[cfg(not(target_os = "android"))]
+    None
+}
+
+pub(crate) fn has_files() -> bool {
+    #[cfg(target_os = "android")]
+    return android::get("hasFiles") == Some(1);
+    #[cfg(not(target_os = "android"))]
+    true
+}
+
+pub(crate) fn ask_files() {
+    #[cfg(target_os = "android")]
+    android::get("askFiles");
+}
+
+pub(crate) fn files_root() -> PathBuf {
+    if cfg!(target_os = "android") {
+        "/storage/emulated/0".into()
+    } else {
+        std::env::var_os("HOME").map_or_else(|| ".".into(), PathBuf::from)
+    }
+}
+
+/// Latest fix: latitude, longitude, accuracy in metres.
+pub(crate) static FIX: Mutex<Option<(f64, f64, f32)>> = Mutex::new(None);
+
+pub(crate) fn location_state() -> i32 {
+    #[cfg(target_os = "android")]
+    return android::get("locationState").unwrap_or(0);
+    #[cfg(not(target_os = "android"))]
+    1
+}
+
+pub(crate) fn ask_location() {
+    #[cfg(target_os = "android")]
+    android::get("askLocation");
+}
+
+pub(crate) fn open_system() {
+    #[cfg(target_os = "android")]
+    android::get("openSystem");
+}
+
 #[allow(unused_variables)]
 pub(crate) fn set_bars(light: bool) {
     #[cfg(target_os = "android")]
@@ -154,6 +208,10 @@ pub(crate) mod android {
         r.map(|v| v.i().unwrap_or(0)).map_err(|e| e.to_string())
     }
 
+    pub fn get(method: &str) -> Option<i32> {
+        call(method, "()I", &[]).ok()
+    }
+
     pub fn fling(y: i32, velocity: i32, max: i32) -> bool {
         call("fling", "(III)V", &[JValue::Int(y), JValue::Int(velocity), JValue::Int(max)]).is_ok()
     }
@@ -234,6 +292,14 @@ pub(crate) mod android {
         for (i, v) in [l, t, r, b].into_iter().enumerate() {
             crate::INSETS[i].store(v, Ordering::Relaxed);
         }
+        if let Some(c) = crate::CTX.get() {
+            c.request_repaint();
+        }
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_com_geopoints_MainActivity_nativeLocation(_env: JNIEnv, _this: JObject, lat: f64, lon: f64, acc: f32) {
+        *crate::FIX.lock().unwrap() = Some((lat, lon, acc));
         if let Some(c) = crate::CTX.get() {
             c.request_repaint();
         }

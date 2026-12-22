@@ -43,6 +43,7 @@ class MainActivity : NativeActivity() {
 
     external fun nativeEdited(kind: Int, text: String)
     external fun nativeFile(name: String, data: ByteArray)
+    external fun nativeLocation(lat: Double, lon: Double, acc: Float)
     external fun nativeBack(): Boolean
     external fun nativeInsets(l: Int, t: Int, r: Int, b: Int)
 
@@ -118,7 +119,7 @@ class MainActivity : NativeActivity() {
         tiles.execute {
             try {
                 val c = java.net.URL(url).openConnection() as java.net.HttpURLConnection
-                c.setRequestProperty("User-Agent", "GeoPoints/0.10 (com.geopoints)")
+                c.setRequestProperty("User-Agent", "GeoPoints/0.15 (com.geopoints)")
                 c.connectTimeout = 10000
                 c.readTimeout = 10000
                 if (c.responseCode == 200) {
@@ -236,6 +237,106 @@ class MainActivity : NativeActivity() {
     override fun onDestroy() {
         editor?.dismiss()
         super.onDestroy()
+    }
+
+    @Suppress("unused")
+    fun dynamicColor(): Int = if (Build.VERSION.SDK_INT >= 31) getColor(android.R.color.system_accent1_500) else 0
+
+    @Suppress("unused")
+    fun systemDark(): Int = if ((resources.configuration.uiMode and 0x30) == 0x20) 1 else 0
+
+    @Suppress("unused")
+    fun openSystem(): Int {
+        runOnUiThread {
+            startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null)))
+        }
+        return 0
+    }
+
+    @Suppress("unused")
+    fun hasFiles(): Int {
+        val ok = if (Build.VERSION.SDK_INT >= 30) android.os.Environment.isExternalStorageManager()
+            else checkSelfPermission(android.Manifest.permission.READ_EXTERNAL_STORAGE) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        return if (ok) 1 else 0
+    }
+
+    @Suppress("unused")
+    fun askFiles(): Int {
+        runOnUiThread {
+            if (Build.VERSION.SDK_INT >= 30) {
+                val a = android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION
+                try {
+                    startActivity(Intent(a, Uri.fromParts("package", packageName, null)))
+                } catch (_: Exception) {
+                    startActivity(Intent(android.provider.Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+                }
+            } else {
+                requestPermissions(arrayOf(android.Manifest.permission.READ_EXTERNAL_STORAGE), 2)
+            }
+        }
+        return 0
+    }
+
+    private var lastGps = 0L
+    private val listener = object : android.location.LocationListener {
+        override fun onLocationChanged(l: android.location.Location) {
+            val now = android.os.SystemClock.elapsedRealtime()
+            if (l.provider == "gps") lastGps = now else if (lastGps > 0 && now - lastGps < 10000) return
+            try { nativeLocation(l.latitude, l.longitude, l.accuracy) } catch (_: Throwable) {}
+        }
+        // Required on Android 10.
+        @Deprecated("unused")
+        override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) {}
+        override fun onProviderEnabled(provider: String) {}
+        override fun onProviderDisabled(provider: String) {}
+    }
+
+    private fun locationAllowed() = checkSelfPermission(android.Manifest.permission.ACCESS_COARSE_LOCATION) ==
+        android.content.pm.PackageManager.PERMISSION_GRANTED
+
+    private fun locations() = getSystemService(LOCATION_SERVICE) as android.location.LocationManager
+
+    private fun startLocation() {
+        if (!locationAllowed()) return
+        locations().removeUpdates(listener)
+        for (p in listOf("gps", "network")) {
+            try { locations().requestLocationUpdates(p, 1000L, 0f, listener, mainLooper) } catch (_: Exception) {}
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        startLocation()
+    }
+
+    override fun onPause() {
+        locations().removeUpdates(listener)
+        super.onPause()
+    }
+
+    /** 0 not allowed, 1 ready, 2 the phone's location is off. */
+    @Suppress("unused")
+    fun locationState(): Int = when {
+        !locationAllowed() -> 0
+        locations().getProviders(true).none { it == "gps" || it == "network" } -> 2
+        else -> 1
+    }
+
+    @Suppress("unused")
+    fun askLocation(): Int {
+        runOnUiThread {
+            if (locationAllowed()) startActivity(Intent(android.provider.Settings.ACTION_LOCATION_SOURCE_SETTINGS))
+            else requestPermissions(arrayOf(android.Manifest.permission.ACCESS_FINE_LOCATION, android.Manifest.permission.ACCESS_COARSE_LOCATION), 3)
+        }
+        return 0
+    }
+
+    override fun onRequestPermissionsResult(req: Int, perms: Array<out String>, results: IntArray) {
+        super.onRequestPermissionsResult(req, perms, results)
+        if (req != 3) return
+        if (locationAllowed()) startLocation()
+        // Denied for good: only app settings can grant it now.
+        else if (results.isNotEmpty() && !shouldShowRequestPermissionRationale(android.Manifest.permission.ACCESS_COARSE_LOCATION)) openSystem()
     }
 
     @Suppress("unused")
