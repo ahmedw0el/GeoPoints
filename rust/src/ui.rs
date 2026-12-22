@@ -46,7 +46,7 @@ fn pal(dark: bool) -> Pal {
     let c = Color32::from_rgb;
     let a = Color32::from_rgba_unmultiplied;
     if dark {
-        Pal { canvas: c(11, 18, 32), bg: c(11, 18, 32), panel: c(17, 24, 39), card: c(21, 30, 48), line: c(36, 48, 68), text: c(229, 231, 235), muted: c(148, 163, 184), accent: c(249, 115, 22), accent2: c(56, 189, 248), on: Color32::WHITE, grid: a(148, 163, 184, 34), major: a(148, 163, 184, 77) }
+        Pal { canvas: c(12, 17, 23), bg: c(17, 22, 29), panel: c(24, 30, 38), card: c(31, 38, 48), line: c(50, 61, 75), text: c(221, 228, 235), muted: c(134, 148, 165), accent: c(232, 163, 61), accent2: c(79, 195, 214), on: c(17, 22, 29), grid: a(120, 150, 180, 30), major: a(120, 150, 180, 70) }
     } else {
         Pal { canvas: c(248, 250, 252), bg: c(241, 245, 249), panel: c(255, 255, 255), card: c(255, 255, 255), line: c(226, 232, 240), text: c(15, 23, 42), muted: c(100, 116, 139), accent: c(234, 88, 12), accent2: c(3, 105, 161), on: Color32::WHITE, grid: a(71, 85, 105, 36), major: a(71, 85, 105, 82) }
     }
@@ -97,7 +97,7 @@ fn apply_theme(ctx: &Context, dark: bool, p: Pal) {
     v.widgets.inactive.bg_stroke = Stroke::new(1.0, p.line);
     v.widgets.hovered.bg_stroke = Stroke::new(1.0, p.accent);
     for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.noninteractive] {
-        w.corner_radius = 10.0.into();
+        w.corner_radius = 3.0.into();
     }
     ctx.set_visuals(v);
 }
@@ -120,9 +120,21 @@ fn icon_btn(ui: &mut Ui, name: &str, size: f32, active: bool, p: Pal) -> egui::R
     let (r, resp) = ui.allocate_exact_size(vec2(size, size), Sense::click());
     if ui.is_rect_visible(r) {
         if active || resp.hovered() {
-            ui.painter().rect_filled(r, 9.0, if active { p.accent } else { p.bg });
+            ui.painter().rect_filled(r, 3.0, if active { p.accent } else { p.bg });
         }
         icon(ui.painter(), name, r.shrink(size * 0.22), if active { p.on } else { p.text });
+    }
+    resp
+}
+
+fn tool_btn(ui: &mut Ui, name: &str, label: &str, w: f32, active: bool, p: Pal) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(vec2(w, 42.0), Sense::click());
+    if ui.is_rect_visible(r) {
+        let fill = if active { p.accent } else if resp.hovered() { p.bg } else { p.card };
+        ui.painter().rect_filled(r, 3.0, fill);
+        let col = if active { p.on } else { p.text };
+        icon(ui.painter(), name, Rect::from_center_size(pos2(r.center().x, r.top() + 14.0), vec2(18.0, 18.0)), col);
+        ui.painter().text(pos2(r.center().x, r.bottom() - 9.0), Align2::CENTER_CENTER, label, FontId::new(11.0, FontFamily::Proportional), col);
     }
     resp
 }
@@ -646,6 +658,7 @@ pub struct App {
     o: Opts,
     show_opts: bool,
     rect: Rect,
+    cursor: Option<(f64, f64)>,
     toast: Option<(String, bool, f64)>,
     draft: Option<(String, String)>,
     recent: Vec<String>,
@@ -666,7 +679,7 @@ impl App {
         let mut a = App {
             page: Page::Home, tm: cfg_num("mode", if std::fs::read_to_string(crate::cfg_path()).unwrap_or_default().contains("theme=light") { 1.0 } else { 0.0 }) as usize % 3, col: cfg_num("color", 0.0) as usize % 7, hue: cfg_num("hue", 0.55), amoled: cfg_num("amoled", 0.0) > 0.5, confirm: false, saved_as: None, doomed: None, splash: None, dir: crate::files_root(), files: None, dark, applied: None, crs: "auto".into(), crs_sel: "auto".into(), custom: String::new(),
             proj: None, wgs: wgs84(), proj_err: None, data: None, sel: None, sel_wgs: None, cx: 0.0, cy: 0.0, sc: 1.0, fit: false,
-            mode: Mode::Pan, wstart: None, show_opts: false, rect: Rect::ZERO, toast: None, draft: None, recent: recent_list(), bar: true, order: [Order::Auto, Order::Penzd, Order::Pnezd][cfg_num("order", 0.0) as usize % 3], preview: None, back: cfg_num("back", 0.0) as usize % 3, layer: cfg_num("map", 0.0) as usize % 3, tiles: Default::default(), ins: (0.0, 0.0, 0.0, 0.0),
+            mode: Mode::Pan, wstart: None, show_opts: false, rect: Rect::ZERO, cursor: None, toast: None, draft: None, recent: recent_list(), bar: true, order: [Order::Auto, Order::Penzd, Order::Pnezd][cfg_num("order", 0.0) as usize % 3], preview: None, back: cfg_num("back", 0.0) as usize % 3, layer: cfg_num("map", 0.0) as usize % 3, tiles: Default::default(), ins: (0.0, 0.0, 0.0, 0.0),
             o: Opts { line: false, labels: false, desc: false, elev: false, grid: true, axis: true, scale: true, north: true, step: 0, style: 0, marker: 1 },
         };
         a.apply_crs(crs);
@@ -1044,7 +1057,7 @@ impl App {
                     group(p, false, false).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.label("Plan background");
-                        if let Some(i) = segmented(ui, &["Theme", "Black", "White"], self.back, p) {
+                        if let Some(i) = segmented(ui, &["CAD", "Black", "White"], self.back, p) {
                             self.back = i;
                             cfg_set("back", i);
                         }
@@ -1460,6 +1473,7 @@ impl App {
         let p = match self.back {
             1 => Pal { canvas: Color32::BLACK, ..pal(true) },
             2 => Pal { canvas: Color32::WHITE, ..pal(false) },
+            _ if !self.dark => Pal { accent: p.accent, ..pal(true) },
             _ => p,
         };
         painter.rect_filled(rect, 0.0, p.canvas);
@@ -1646,8 +1660,18 @@ impl App {
         painter.extend(drawn);
         if let Some(i) = self.sel {
             let q = tx(d.pts[i].e, d.pts[i].n);
-            painter.circle_filled(q, r + 3.0, Color32::from_rgb(244, 63, 94));
-            painter.circle_stroke(q, r + 7.0, Stroke::new(1.5, Color32::from_rgb(244, 63, 94)));
+            let hair = Stroke::new(1.0, p.accent);
+            let box_r = r + 5.0;
+            for (from, to) in [
+                (pos2(rect.left(), q.y), pos2(q.x - box_r, q.y)),
+                (pos2(q.x + box_r, q.y), pos2(rect.right(), q.y)),
+                (pos2(q.x, rect.top()), pos2(q.x, q.y - box_r)),
+                (pos2(q.x, q.y + box_r), pos2(q.x, rect.bottom())),
+            ] {
+                painter.line_segment([from, to], hair);
+            }
+            painter.circle_filled(q, r, p.accent);
+            painter.rect_stroke(Rect::from_center_size(q, vec2(box_r * 2.0, box_r * 2.0)), 0.0, Stroke::new(1.5, p.accent), StrokeKind::Middle);
         }
         // scale bar, north arrow, cursor readout
         if self.o.scale {
@@ -1666,41 +1690,49 @@ impl App {
             painter.add(Shape::convex_polygon(vec![pos2(x, y - 22.0), pos2(x - 8.0, y + 8.0), pos2(x, y + 2.0), pos2(x + 8.0, y + 8.0)], p.text, Stroke::NONE));
             painter.text(pos2(x, y - 26.0), Align2::CENTER_BOTTOM, "N", FontId::new(12.0, bold()), p.text);
         }
-        if let Some(h) = resp.hover_pos() {
-            painter.text(rect.left_bottom() + vec2(10.0, -8.0), Align2::LEFT_BOTTOM, format!("E {:.3}   N {:.3}", cx + (h.x - c.x) as f64 / sc, cy - (h.y - c.y) as f64 / sc), FontId::new(12.0, FontFamily::Proportional), p.muted);
+        self.cursor = resp.hover_pos().map(|h| (cx + (h.x - c.x) as f64 / sc, cy - (h.y - c.y) as f64 / sc));
+    }
+
+    /// Cursor position, else the selected point, else the view centre.
+    fn readout(&self) -> String {
+        if let Some((e, n)) = self.cursor {
+            return format!("E {e:.3}   N {n:.3}");
         }
+        if let (Some(d), Some(i)) = (&self.data, self.sel) {
+            let pt = &d.pts[i];
+            return format!("{}   E {:.3}   N {:.3}   Z {:.3}", pt.p, pt.e, pt.n, pt.z);
+        }
+        format!("Centre   E {:.3}   N {:.3}", self.cx, self.cy)
     }
 
     fn toolbar(&mut self, ui: &mut Ui, p: Pal) {
-        egui::Panel::bottom("tb").exact_size(if self.bar { 48.0 } else { 26.0 }).frame(Frame::new().fill(p.panel).stroke(Stroke::new(1.0, p.line))).show(ui, |ui| {
+        egui::Panel::bottom("tb").exact_size(if self.bar { 108.0 } else { 50.0 }).frame(Frame::new().fill(p.panel).stroke(Stroke::new(1.0, p.line))).show(ui, |ui| {
+            ui.spacing_mut().item_spacing = vec2(4.0, 2.0);
+            // The readout stays visible when the tools are hidden.
+            let readout = self.readout();
             if !self.bar {
+                let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
+                ui.painter().text(line.center(), Align2::CENTER_CENTER, readout, FontId::new(12.0, FontFamily::Proportional), p.muted);
                 let (r, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click());
-                icon(ui.painter(), "nav-arrow-up", Rect::from_center_size(r.center(), vec2(22.0, 22.0)), p.muted);
+                icon(ui.painter(), "nav-arrow-up", Rect::from_center_size(r.center(), vec2(20.0, 20.0)), p.muted);
                 if resp.clicked() {
                     self.bar = true;
                 }
                 return;
             }
-            let sz = ((ui.available_width() - 30.0) / 9.0).min(40.0);
-            ui.spacing_mut().item_spacing.x = 3.0;
-            ui.horizontal_centered(|ui| {
-                ui.add_space(((ui.available_width() - 9.0 * sz - 24.0) / 2.0).max(0.0));
-                if icon_btn(ui, "drag-hand-gesture", sz, self.mode == Mode::Pan, p).on_hover_text("Pan (P)").clicked() {
+            let w = ((ui.available_width() - 20.0) / 4.0).min(96.0);
+            ui.horizontal(|ui| {
+                ui.add_space(((ui.available_width() - 4.0 * w - 12.0) / 2.0).max(0.0));
+                if tool_btn(ui, "drag-hand-gesture", "Pan", w, self.mode == Mode::Pan, p).on_hover_text("Pan (P)").clicked() {
                     self.mode = Mode::Pan;
                 }
-                if icon_btn(ui, "select-window", sz, self.mode == Mode::Win, p).on_hover_text("Zoom window (W)").clicked() {
+                if tool_btn(ui, "select-window", "Window", w, self.mode == Mode::Win, p).on_hover_text("Zoom window (W)").clicked() {
                     self.mode = if self.mode == Mode::Win { Mode::Pan } else { Mode::Win };
                 }
-                if icon_btn(ui, "zoom-in", sz, false, p).on_hover_text("Zoom in (+)").clicked() {
-                    self.sc *= 1.4;
-                }
-                if icon_btn(ui, "zoom-out", sz, false, p).on_hover_text("Zoom out (-)").clicked() {
-                    self.sc /= 1.4;
-                }
-                if icon_btn(ui, "expand", sz, false, p).on_hover_text("Zoom extents (E / Home)").clicked() {
+                if tool_btn(ui, "expand", "Zoom fit", w, false, p).on_hover_text("Zoom extents (E / Home)").clicked() {
                     self.fit = true;
                 }
-                if icon_btn(ui, "map", sz, self.layer > 0, p).on_hover_text("Map").clicked() {
+                if tool_btn(ui, "map", "Layers", w, self.layer > 0, p).on_hover_text("Map").clicked() {
                     self.layer = (self.layer + 1) % map::LAYERS.len();
                     cfg_set("map", self.layer);
                     let ready = self.data.as_ref().is_some_and(|d| d.geo || self.proj.is_some() || (d.bbox.0.abs().max(d.bbox.1.abs()) <= 180.0 && d.bbox.2.abs().max(d.bbox.3.abs()) <= 90.0));
@@ -1709,6 +1741,16 @@ impl App {
                     } else {
                         self.toast(ui.ctx(), format!("Map: {}", map::LAYERS[self.layer]), false);
                     }
+                }
+            });
+            let sz = 36.0;
+            ui.horizontal(|ui| {
+                ui.add_space(((ui.available_width() - 5.0 * sz - 16.0) / 2.0).max(0.0));
+                if icon_btn(ui, "zoom-in", sz, false, p).on_hover_text("Zoom in (+)").clicked() {
+                    self.sc *= 1.4;
+                }
+                if icon_btn(ui, "zoom-out", sz, false, p).on_hover_text("Zoom out (-)").clicked() {
+                    self.sc /= 1.4;
                 }
                 if icon_btn(ui, "view-grid", sz, self.o.grid, p).on_hover_text("Grid (G)").clicked() {
                     self.o.grid = !self.o.grid;
@@ -1721,6 +1763,8 @@ impl App {
                     self.show_opts = false;
                 }
             });
+            let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 18.0), Sense::hover());
+            ui.painter().text(line.center(), Align2::CENTER_CENTER, readout, FontId::new(12.0, FontFamily::Proportional), p.muted);
         });
     }
 
