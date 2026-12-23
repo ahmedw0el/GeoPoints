@@ -43,7 +43,8 @@ class MainActivity : NativeActivity() {
 
     external fun nativeEdited(kind: Int, text: String)
     external fun nativeFile(name: String, data: ByteArray)
-    external fun nativeLocation(lat: Double, lon: Double, acc: Float)
+    external fun nativeLocation(lat: Double, lon: Double, acc: Float, alt: Double)
+    external fun nativePhoto(lat: Double, lon: Double, alt: Double, name: String)
     external fun nativeBack(): Boolean
     external fun nativeInsets(l: Int, t: Int, r: Int, b: Int)
 
@@ -119,7 +120,7 @@ class MainActivity : NativeActivity() {
         tiles.execute {
             try {
                 val c = java.net.URL(url).openConnection() as java.net.HttpURLConnection
-                c.setRequestProperty("User-Agent", "GeoPoints/0.17 (com.geopoints)")
+                c.setRequestProperty("User-Agent", "GeoPoints/0.19 (com.geopoints)")
                 c.connectTimeout = 10000
                 c.readTimeout = 10000
                 if (c.responseCode == 200) {
@@ -143,10 +144,19 @@ class MainActivity : NativeActivity() {
         }
     }
 
+    // Speed of a fling that a new touch caught, so repeated swipes build up speed.
+    private var caughtSpeed = 0f
+    private var caughtDirection = 0
+    private var caughtAt = 0L
+
     @Suppress("unused")
     @Synchronized
     fun fling(y: Int, velocity: Int, max: Int) {
-        scroller.fling(0, y, 0, velocity, 0, 0, 0, max)
+        var v = velocity
+        val recent = android.os.SystemClock.uptimeMillis() - caughtAt < 400
+        if (recent && Integer.signum(v) == caughtDirection) v += (caughtSpeed * caughtDirection).toInt()
+        caughtSpeed = 0f
+        scroller.fling(0, y, 0, v, 0, 0, 0, max)
     }
 
     /** Current position, or -1 once the fling has finished. */
@@ -157,6 +167,11 @@ class MainActivity : NativeActivity() {
     @Suppress("unused")
     @Synchronized
     fun stopFling() {
+        if (!scroller.isFinished) {
+            caughtSpeed = scroller.currVelocity
+            caughtDirection = Integer.signum(scroller.finalY - scroller.startY)
+            caughtAt = android.os.SystemClock.uptimeMillis()
+        }
         scroller.forceFinished(true)
     }
 
@@ -377,7 +392,7 @@ class MainActivity : NativeActivity() {
         override fun onLocationChanged(l: android.location.Location) {
             val now = android.os.SystemClock.elapsedRealtime()
             if (l.provider == "gps") lastGps = now else if (lastGps > 0 && now - lastGps < 10000) return
-            try { nativeLocation(l.latitude, l.longitude, l.accuracy) } catch (_: Throwable) {}
+            try { nativeLocation(l.latitude, l.longitude, l.accuracy, if (l.hasAltitude()) l.altitude else Double.NaN) } catch (_: Throwable) {}
         }
         // Required on Android 10.
         @Deprecated("unused")
@@ -440,10 +455,64 @@ class MainActivity : NativeActivity() {
 
     override fun onRequestPermissionsResult(req: Int, perms: Array<out String>, results: IntArray) {
         super.onRequestPermissionsResult(req, perms, results)
+        if (req == 4) pickImage()
         if (req != 3) return
         if (locationAllowed()) startLocation()
         // Denied for good: only app settings can grant it now.
         else if (results.isNotEmpty() && !shouldShowRequestPermissionRationale(android.Manifest.permission.ACCESS_COARSE_LOCATION)) openSystem()
+    }
+
+    @Suppress("unused")
+    fun keepAwake(on: Boolean) {
+        runOnUiThread {
+            if (on) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+
+    @Suppress("unused")
+    fun openPhoto(): Int {
+        runOnUiThread {
+            // Android hides the location inside photos without this permission.
+            if (checkSelfPermission(android.Manifest.permission.ACCESS_MEDIA_LOCATION) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(arrayOf(android.Manifest.permission.ACCESS_MEDIA_LOCATION), 4)
+            } else pickImage()
+        }
+        return 0
+    }
+
+    private fun pickImage() {
+        startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "image/*"
+        }, 5)
+    }
+
+    private fun readPhoto(uri: Uri) {
+        Thread {
+            var name = "Photo"
+            var lat = Double.NaN
+            var lon = Double.NaN
+            var alt = Double.NaN
+            try {
+                contentResolver.query(uri, null, null, null, null)?.use { c ->
+                    val k = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (c.moveToFirst() && k >= 0) name = c.getString(k) ?: name
+                }
+                contentResolver.openInputStream(uri)!!.use {
+                    val exif = android.media.ExifInterface(it)
+                    val at = FloatArray(2)
+                    @Suppress("DEPRECATION")
+                    if (exif.getLatLong(at)) {
+                        lat = at[0].toDouble()
+                        lon = at[1].toDouble()
+                        alt = exif.getAltitude(Double.NaN)
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+            nativePhoto(lat, lon, alt, name)
+        }.start()
     }
 
     @Suppress("unused")
@@ -477,6 +546,7 @@ class MainActivity : NativeActivity() {
     override fun onActivityResult(req: Int, res: Int, data: Intent?) {
         super.onActivityResult(req, res, data)
         if (req == 1 && res == RESULT_OK) data?.data?.let { readUri(it) }
+        if (req == 5 && res == RESULT_OK) data?.data?.let { readPhoto(it) }
     }
 
     @Deprecated("simple")

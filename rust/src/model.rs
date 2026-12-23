@@ -108,6 +108,105 @@ pub fn to_wgs84(src: Option<&Proj>, wgs: &Proj, geo: bool, e: f64, n: f64) -> Op
     }
 }
 
+/// Plan coordinates (e, n) of a WGS84 position.
+pub fn from_wgs84(src: Option<&Proj>, wgs: &Proj, geo: bool, lat: f64, lon: f64) -> Option<(f64, f64)> {
+    match src {
+        Some(s) if !geo => {
+            let mut p = (lon.to_radians(), lat.to_radians());
+            transform(wgs, s, &mut p).ok()?;
+            Some(p)
+        }
+        _ => Some((lon, lat)),
+    }
+}
+
+/// One angle in decimal degrees (30.5), DMM (30 30.0 N) or DMS (30°30'00"N).
+pub fn angle(s: &str) -> Option<f64> {
+    let t = s.trim().to_ascii_uppercase();
+    let west = t.contains('S') || t.contains('W');
+    let clean: String = t.chars().map(|c| if c.is_ascii_digit() || c == '.' || c == '-' { c } else { ' ' }).collect();
+    let v: Vec<f64> = clean.split_whitespace().map(|x| x.parse().ok()).collect::<Option<_>>()?;
+    if v.is_empty() || v.len() > 3 || v[1..].iter().any(|x| !(0.0..60.0).contains(x)) {
+        return None;
+    }
+    let mag = v[0].abs() + v.get(1).unwrap_or(&0.0) / 60.0 + v.get(2).unwrap_or(&0.0) / 3600.0;
+    Some(if west || t.starts_with('-') { -mag } else { mag })
+}
+
+pub enum Typed {
+    Degrees { lat: f64, lon: f64, note: String },
+    Grid { e: f64, n: f64, note: String },
+}
+
+/// "latitude, longitude, note" or, for values beyond degrees, "east, north, note".
+pub fn typed(s: &str) -> Option<Typed> {
+    let mut it = s.splitn(3, [',', ';']);
+    let (a, b) = (it.next()?, it.next()?);
+    let note = it.next().unwrap_or("").trim().to_string();
+    let (x, y) = (angle(a)?, angle(b)?);
+    if x.abs() > 180.0 || y.abs() > 180.0 {
+        return Some(Typed::Grid { e: x, n: y, note });
+    }
+    // Hemisphere letters settle the order when longitude is typed first.
+    let swapped = a.to_ascii_uppercase().contains(['E', 'W']) && b.to_ascii_uppercase().contains(['N', 'S']);
+    let (lat, lon) = if swapped { (y, x) } else { (x, y) };
+    (lat.abs() <= 90.0).then_some(Typed::Degrees { lat, lon, note })
+}
+
+fn attr(s: &str, name: &str) -> Option<f64> {
+    let i = s.find(&format!("{name}="))? + name.len() + 1;
+    let q = s[i..].chars().next()?;
+    let rest = &s[i + 1..];
+    num(&rest[..rest.find(q)?])
+}
+
+/// Waypoints, route points and track points.
+fn parse_gpx(s: &str) -> Parsed {
+    let (mut out, mut skip) = (Vec::new(), 0);
+    for kind in ["wpt", "rtept", "trkpt"] {
+        for chunk in s.split(&format!("<{kind}")).skip(1) {
+            let Some(end) = chunk.find('>') else { continue };
+            let head = &chunk[..end];
+            let body = if head.ends_with('/') { "" } else { chunk[end + 1..].split(&format!("</{kind}>")).next().unwrap_or("") };
+            match (attr(head, "lon"), attr(head, "lat")) {
+                (Some(e), Some(n)) => out.push(Pt {
+                    p: tag(body, "name").map(clean).unwrap_or_else(|| (out.len() + 1).to_string()),
+                    e,
+                    n,
+                    z: tag(body, "ele").and_then(num).unwrap_or(0.0),
+                    d: tag(body, "desc").map(clean).unwrap_or_default(),
+                }),
+                _ => skip += 1,
+            }
+        }
+    }
+    (out, skip, true, false, true)
+}
+
+pub fn bounds(pts: &[Pt]) -> (f64, f64, f64, f64) {
+    if pts.is_empty() {
+        return (0.0, 0.0, 0.0, 0.0);
+    }
+    let mut b = (f64::MAX, f64::MIN, f64::MAX, f64::MIN);
+    for p in pts {
+        b.0 = b.0.min(p.e);
+        b.1 = b.1.max(p.e);
+        b.2 = b.2.min(p.n);
+        b.3 = b.3.max(p.n);
+    }
+    b
+}
+
+/// The text file that field points are saved to; `load` reads it back.
+pub fn to_text(d: &Data) -> String {
+    let safe = |s: &str| s.replace([',', '\n', '\r'], ";");
+    let mut out = String::from(if d.geo { "P,Lon,Lat,Z,D\n" } else { "P,E,N,Z,D\n" });
+    for p in &d.pts {
+        out.push_str(&format!("{},{},{},{},{}\n", safe(&p.p), p.e, p.n, p.z, safe(&p.d)));
+    }
+    out
+}
+
 fn num(s: &str) -> Option<f64> {
     s.trim().parse().ok()
 }
@@ -266,24 +365,42 @@ fn parse_kml(s: &str) -> Parsed {
 pub fn load(name: &str, bytes: &[u8], order: Order) -> Result<Data, String> {
     let text = crate::text::decode(bytes);
     let text = text.trim_start_matches('\u{feff}');
-    let kml = name.rsplit('.').next().map_or(false, |e| e.eq_ignore_ascii_case("kml"));
-    let (pts, skipped, geo, north_first, from_header) = if kml { parse_kml(text) } else { parse_text(text, order) };
+    let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    let (pts, skipped, geo, north_first, from_header) = match ext.as_str() {
+        "kml" => parse_kml(text),
+        "gpx" => parse_gpx(text),
+        _ => parse_text(text, order),
+    };
     if pts.is_empty() {
         return Err("No points found in this file".into());
     }
-    let mut b = (f64::MAX, f64::MIN, f64::MAX, f64::MIN);
-    for p in &pts {
-        b.0 = b.0.min(p.e);
-        b.1 = b.1.max(p.e);
-        b.2 = b.2.min(p.n);
-        b.3 = b.3.max(p.n);
-    }
+    let b = bounds(&pts);
     Ok(Data { name: name.to_string(), pts, skipped, geo, north_first, from_header, bbox: b })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn angles() {
+        assert!((angle("30°30'36\"N").unwrap() - 30.51).abs() < 1e-9);
+        assert!((angle("31 15.0 W").unwrap() + 31.25).abs() < 1e-9);
+        assert_eq!(angle("-2.17403"), Some(-2.17403));
+        assert!(angle("30 75").is_none());
+        assert!(matches!(typed("41.40338, 2.17403, a,b"), Some(Typed::Degrees { lat, .. }) if lat == 41.40338));
+        assert!(matches!(typed("31.2 E, 30.1 N"), Some(Typed::Degrees { lat, .. }) if lat == 30.1));
+        assert!(matches!(typed("634351.5, 816019"), Some(Typed::Grid { .. })));
+        assert!(typed("hello, 2").is_none());
+    }
+    #[test]
+    fn gpx_and_saved_text() {
+        let mut d = load("a.gpx", b"<gpx><wpt lat=\"30\" lon=\"31\"><ele>5</ele><name>A</name></wpt><trk><trkseg><trkpt lon='31.5' lat='30.5'/></trkseg></trk></gpx>", Order::Auto).unwrap();
+        assert_eq!((d.pts.len(), d.pts[0].e, d.pts[0].z, d.pts[1].n), (2, 31.0, 5.0, 30.5));
+        d.pts[0].d = "x, y".into();
+        let back = load("f.txt", to_text(&d).as_bytes(), Order::Auto).unwrap();
+        assert!(back.geo);
+        assert_eq!((back.pts[0].e, back.pts[0].n, back.pts[0].d.as_str()), (31.0, 30.0, "x; y"));
+    }
     #[test]
     fn penzd() {
         let d = load("a.txt", b"1,634351.571,816019.198,18.226,AS,x\n", Order::Auto).unwrap();

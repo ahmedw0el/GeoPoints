@@ -7,6 +7,8 @@ use eframe::egui::{
 use proj4rs::Proj;
 use std::sync::{atomic::Ordering, Arc};
 
+mod field;
+
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Clone, Copy, PartialEq)]
@@ -187,6 +189,9 @@ struct Scroll {
     flinging: bool,
     pass: u64,
     area: Option<Rect>,
+    /// Recent (time, finger y) samples of the current drag.
+    trail: [(f64, f32); 8],
+    count: usize,
 }
 
 /// Vertical scroll area: the content follows the finger 1:1, and after release Android's own
@@ -214,12 +219,28 @@ fn scroll(ui: &mut Ui, salt: &str, add: impl FnOnce(&mut Ui)) {
             // Include the distance travelled before the drag was recognised.
             let first = if s.dragging { delta } else { ui.input(|i| i.pointer.interact_pos().map_or(0.0, |p| p.y - start.map_or(p.y, |o| o.y))) };
             s.offset -= first;
+            if let Some(q) = ui.input(|i| i.pointer.interact_pos()) {
+                if !s.dragging {
+                    s.count = 0;
+                }
+                s.trail[s.count % 8] = (ui.input(|i| i.time), q.y);
+                s.count += 1;
+            }
             s.dragging = true;
             moved = true;
         }
     } else {
         if s.dragging {
             s.dragging = false;
+            // The speed at the end of the swipe (last 50 ms); egui's own average over 100 ms lags behind a flick.
+            let now = ui.input(|i| i.time);
+            let held = &s.trail[..s.count.min(8)];
+            let newest = held.iter().copied().max_by(|a, b| a.0.total_cmp(&b.0));
+            let oldest = held.iter().copied().filter(|a| newest.is_some_and(|n| n.0 - a.0 <= 0.05)).min_by(|a, b| a.0.total_cmp(&b.0));
+            let vel = match (oldest, newest) {
+                (Some(a), Some(b)) if b.0 - a.0 > 0.008 && now - b.0 < 0.06 => (b.1 - a.1) / (b.0 - a.0) as f32,
+                _ => vel,
+            };
             if vel.abs() > 50.0 {
                 s.flinging = crate::start_fling(s.offset * ppp, -vel * ppp, s.max * ppp);
             }
@@ -405,7 +426,7 @@ fn list_dir(dir: &std::path::Path) -> Vec<(String, bool)> {
         .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path().is_dir()))
         .filter(|(n, folder)| {
             let ext = n.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
-            !n.starts_with('.') && (*folder || ["txt", "csv", "kml", "xyz", "pts"].contains(&ext.as_str()))
+            !n.starts_with('.') && (*folder || ["txt", "csv", "kml", "gpx", "xyz", "pts"].contains(&ext.as_str()))
         })
         .collect();
     v.sort_by_key(|(n, folder)| (!*folder, n.to_lowercase()));
@@ -415,6 +436,9 @@ fn list_dir(dir: &std::path::Path) -> Vec<(String, bool)> {
 fn file_row(ui: &mut Ui, name: &str, folder: bool, p: Pal) -> bool {
     let full = ui.available_width();
     let (area, resp) = ui.allocate_exact_size(vec2(full, 52.0), Sense::click());
+    if !ui.is_rect_visible(area) {
+        return false;
+    }
     let r = area.shrink2(vec2(12.0, 0.0));
     let pt = ui.painter_at(r);
     pt.rect(r, 12.0, p.card, Stroke::new(1.0, p.line), StrokeKind::Inside);
@@ -435,6 +459,9 @@ enum Act {
 /// MD3 list item with an overflow menu.
 fn list_item(ui: &mut Ui, ic: &str, name: &str, p: Pal) -> Option<Act> {
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 72.0), Sense::click());
+    if !ui.is_rect_visible(r) {
+        return None;
+    }
     let pt = ui.painter_at(r);
     if resp.hovered() {
         pt.rect_filled(r, 0.0, p.card);
@@ -471,6 +498,19 @@ fn list_item(ui: &mut Ui, ic: &str, name: &str, p: Pal) -> Option<Act> {
 const MARKS: [f32; 4] = [3.0, 4.0, 6.0, 8.0];
 
 const LOG: &[(&str, &str, &[&str])] = &[
+    ("v0.19", "New map, field points and smoother scrolling", &[
+        "New map look: sharper street maps (light and dark), satellite imagery, topographic and plan-only views.",
+        "Floating map buttons replace the bottom toolbar. Pinch to zoom; other tools are under the three dots.",
+        "Coarser map tiles show while sharp ones load, and degree files are no longer squashed north to south.",
+        "Add points from your live position, by typing coordinates (decimal, DMS or DMM), from a photo's location, or by long-pressing the map.",
+        "Record points automatically every few metres or seconds while GeoPoints stays open.",
+        "Added points are saved to Documents/GeoPoints. Your original file is not changed.",
+        "Edit a point's note or delete it from its card.",
+        "Open GPX files. Export points as CSV, KML or GPX.",
+        "FIXED: repeated swipes now build up speed, and a quick flick keeps its speed.",
+        "FIXED: long file lists no longer draw rows that are off screen.",
+        "Faster release build of the app.",
+    ]),
     ("v0.18", "New Settings look", &[
         "Google Sans Flex typeface.",
         "Settings uses Material 3 grouped lists with a new App information section: What's New, About and Version.",
@@ -664,7 +704,6 @@ pub struct App {
     o: Opts,
     show_opts: bool,
     rect: Rect,
-    cursor: Option<(f64, f64)>,
     pinching: bool,
     card_h: f32,
     /// 0 is metric, 1 is imperial.
@@ -678,13 +717,20 @@ pub struct App {
     toast: Option<(String, bool, f64)>,
     draft: Option<(String, String)>,
     recent: Vec<String>,
-    bar: bool,
     order: Order,
     preview: Option<String>,
     back: usize,
     layer: usize,
     tiles: map::Tiles,
     ins: (f32, f32, f32, f32),
+    /// Screen stretch of north over east (degree plans only).
+    ky: f64,
+    /// Long-pressed spot waiting to be added (plan coordinates).
+    pending: Option<(f64, f64)>,
+    /// Where added points are saved.
+    field_file: Option<std::path::PathBuf>,
+    sheet: field::Sheet,
+    rec: Option<field::Rec>,
 }
 
 impl App {
@@ -695,7 +741,7 @@ impl App {
         let mut a = App {
             page: Page::Home, tm: cfg_num("mode", if std::fs::read_to_string(crate::cfg_path()).unwrap_or_default().contains("theme=light") { 1.0 } else { 0.0 }) as usize % 3, col: cfg_num("color", 0.0) as usize % 7, hue: cfg_num("hue", 0.55), amoled: cfg_num("amoled", 0.0) > 0.5, confirm: false, saved_as: None, doomed: None, splash: None, dir: crate::files_root(), files: None, dark, applied: None, crs: "auto".into(), crs_sel: "auto".into(), custom: String::new(),
             proj: None, wgs: wgs84(), proj_err: None, data: None, sel: None, sel_wgs: None, cx: 0.0, cy: 0.0, sc: 1.0, fit: false,
-            mode: Mode::Pan, wstart: None, show_opts: false, rect: Rect::ZERO, cursor: None, pinching: false, card_h: 0.0, dxf: None, adding_dxf: false, dxf_panel: false, units: cfg_num("units", 0.0) as usize % 2, edit_now: false, toast: None, draft: None, recent: recent_list(), bar: true, order: [Order::Auto, Order::Penzd, Order::Pnezd][cfg_num("order", 0.0) as usize % 3], preview: None, back: cfg_num("back", 0.0) as usize % 3, layer: 0, tiles: Default::default(), ins: (0.0, 0.0, 0.0, 0.0),
+            mode: Mode::Pan, wstart: None, show_opts: false, rect: Rect::ZERO, pinching: false, card_h: 0.0, dxf: None, adding_dxf: false, dxf_panel: false, units: cfg_num("units", 0.0) as usize % 2, edit_now: false, toast: None, draft: None, recent: recent_list(), order: [Order::Auto, Order::Penzd, Order::Pnezd][cfg_num("order", 0.0) as usize % 3], preview: None, back: cfg_num("back", 0.0) as usize % 3, layer: cfg_num("layer", 1.0) as usize % map::LAYERS.len(), tiles: Default::default(), ins: (0.0, 0.0, 0.0, 0.0), ky: 1.0, pending: None, field_file: None, sheet: field::Sheet::None, rec: None,
             o: Opts { line: false, labels: false, desc: false, elev: false, grid: true, axis: false, scale: false, north: true, step: 0, style: 0, marker: 1 },
         };
         a.apply_crs(crs);
@@ -760,10 +806,14 @@ impl App {
                 self.recent = recent_list();
                 let not_deg = !d.geo && self.proj.is_none() && (d.bbox.0.abs().max(d.bbox.1.abs()) > 180.0 || d.bbox.2.abs().max(d.bbox.3.abs()) > 90.0);
                 self.data = Some(d);
+                self.field_file = None;
                 self.dxf = None;
                 self.dxf_panel = false;
                 self.sel = None;
                 self.sel_wgs = None;
+                self.pending = None;
+                self.sheet = field::Sheet::None;
+                self.stop_recording();
                 self.fit = true;
                 self.page = Page::Plan;
                 if let Err(e) = saved {
@@ -811,6 +861,8 @@ impl App {
                     }
                 }
             }
+            Some((crate::EDIT_POINT, t)) => self.typed_point(ctx, &t),
+            Some((crate::EDIT_NOTE, t)) => self.set_note(ctx, &t),
             Some((crate::EDIT_CRS, t)) => {
                 self.custom = t.trim().to_string();
                 self.apply_custom();
@@ -821,9 +873,13 @@ impl App {
             crate::read_path(f.path());
         }
         // NativeActivity delivers Back (button or edge swipe) as a key press.
+        self.field_poll(ctx);
         let key = ctx.input(|i| i.key_pressed(egui::Key::BrowserBack));
         if BACK.swap(false, Ordering::Relaxed) | key {
-            if self.dxf_panel && self.page == Page::Plan {
+            if self.page == Page::Plan && (self.sheet != field::Sheet::None || self.pending.is_some()) {
+                self.sheet = field::Sheet::None;
+                self.pending = None;
+            } else if self.dxf_panel && self.page == Page::Plan {
                 self.dxf_panel = false;
             } else if self.confirm {
                 self.confirm = false;
@@ -867,7 +923,7 @@ impl App {
                         ui.painter().rect(chip, 10.0, p.card, Stroke::new(1.0, p.line), StrokeKind::Inside);
                         icon(ui.painter(), "list", Rect::from_center_size(pos2(chip.min.x + 18.0, r.center().y), vec2(20.0, 20.0)), p.accent);
                         ui.painter_at(chip.shrink2(vec2(6.0, 0.0))).galley(pos2(chip.min.x + 34.0, r.center().y - g.size().y / 2.0), g, p.text);
-                        if resp.on_hover_text("Points review").clicked() {
+                        if resp.on_hover_text("Points review").clicked() && self.draft.is_some() {
                             self.page = Page::Review;
                         }
                     } else {
@@ -946,8 +1002,8 @@ impl App {
         }
     }
 
-    /// Blue dot on the plan and a button that centres on it.
-    fn my_dot(&mut self, ui: &mut Ui, p: Pal) {
+    /// Blue dot on the plan and the line to the selected point.
+    fn my_dot(&mut self, ui: &mut Ui) {
         let Some(geo) = self.data.as_ref().map(|d| d.geo) else { return };
         let r = self.rect;
         let at = self.my_plan_pos(geo);
@@ -955,7 +1011,7 @@ impl App {
         // Without a CRS, only degree files share coordinates with the fix.
         let at = at.filter(|_| geo || self.proj.is_some() || self.data.as_ref().is_some_and(|d| d.bbox.0.abs().max(d.bbox.1.abs()) <= 180.0 && d.bbox.2.abs().max(d.bbox.3.abs()) <= 90.0));
         let target = self.sel.and_then(|i| self.data.as_ref()?.pts.get(i).map(|q| (q.e, q.n)));
-        let screen = |e: f64, n: f64| r.center() + vec2(((e - self.cx) * self.sc) as f32, (-(n - self.cy) * self.sc) as f32);
+        let screen = |e: f64, n: f64| r.center() + vec2(((e - self.cx) * self.sc) as f32, (-(n - self.cy) * self.sc * self.ky) as f32);
         if let (Some((e, n)), Some((te, tn))) = (at, target) {
             let (from, to) = (screen(e, n), screen(te, tn));
             let pt = ui.painter_at(r);
@@ -985,20 +1041,10 @@ impl App {
             }
         }
         if let Some((e, n)) = at {
-            let s = r.center() + vec2(((e - self.cx) * self.sc) as f32, (-(n - self.cy) * self.sc) as f32);
+            let s = r.center() + vec2(((e - self.cx) * self.sc) as f32, (-(n - self.cy) * self.sc * self.ky) as f32);
             let pt = ui.painter_at(r);
             pt.circle_filled(s, 18.0, Color32::from_rgba_unmultiplied(37, 99, 235, 50));
             pt.circle(s, 7.0, blue, Stroke::new(2.5, Color32::WHITE));
-        }
-        let b = Rect::from_min_size(pos2(r.max.x - 56.0, (r.max.y - 56.0 - if self.sel.is_some() && !self.show_opts { self.card_h + 10.0 } else { 0.0 }).max(r.min.y + 8.0)), vec2(44.0, 44.0));
-        ui.painter().circle(b.center(), 22.0, p.panel, Stroke::new(1.0, p.line));
-        icon(ui.painter(), "map-pin", b.shrink(11.0), blue);
-        if ui.interact(b, Id::new("me"), Sense::click()).on_hover_text("My location").clicked() {
-            match at {
-                Some((e, n)) => (self.cx, self.cy) = (e, n),
-                None if crate::location_state() != 1 => crate::ask_location(),
-                None => self.toast(ui.ctx(), "Waiting for a fix\u{2026}", false),
-            }
         }
     }
 
@@ -1029,6 +1075,13 @@ impl App {
         icon(ui.painter(), "add", fab.shrink(24.0), p.on);
         if resp.clicked() {
             self.new_file();
+        }
+        let b = Rect::from_center_size(fab.center_top() - vec2(0.0, 40.0), vec2(56.0, 56.0));
+        let map = ui.interact(b, Id::new("fab-map"), Sense::click()).on_hover_text("Map");
+        ui.painter().rect_filled(b, if map.is_pointer_button_down_on() { 28.0 } else { 16.0 }, p.card.lerp_to_gamma(p.accent, 0.22));
+        icon(ui.painter(), "map", b.shrink(16.0), p.accent);
+        if map.clicked() {
+            self.open_map();
         }
         self.confirm_delete(ui.ctx(), p);
     }
@@ -1162,7 +1215,7 @@ impl App {
                     }
                     if ui.button("Reset").clicked() {
                         let _ = std::fs::remove_file(crate::cfg_path());
-                        (self.tm, self.col, self.hue, self.amoled, self.back, self.layer, self.order) = (0, 0, 0.55, false, 0, 0, Order::Auto);
+                        (self.tm, self.col, self.hue, self.amoled, self.back, self.layer, self.order) = (0, 0, 0.55, false, 0, 1, Order::Auto);
                         self.units = 0;
                         self.crs_sel = "auto".into();
                         self.custom.clear();
@@ -1469,10 +1522,10 @@ impl App {
     fn popup(&mut self, ctx: &Context, p: Pal) {
         let (Some(i), Some(d)) = (self.sel, &self.data) else { return };
         let Some(pt) = d.pts.get(i) else { return };
-        let w = (self.rect.width() - 48.0).clamp(160.0, 240.0);
+        let w = (self.rect.width() - 116.0).clamp(160.0, 240.0);
         let max_h = (self.rect.height() - 40.0).max(80.0);
-        let mut close = false;
-        let area = egui::Area::new(Id::new("pt")).order(egui::Order::Middle).pivot(Align2::CENTER_BOTTOM).fixed_pos(self.rect.center_bottom() - vec2(0.0, 10.0)).show(ctx, |ui| {
+        let (mut close, mut note, mut delete) = (false, false, false);
+        let area = egui::Area::new(Id::new("pt")).order(egui::Order::Middle).pivot(Align2::CENTER_BOTTOM).fixed_pos(self.rect.left_bottom() + vec2(12.0 + w / 2.0 + 10.0, -24.0)).show(ctx, |ui| {
             card(p).inner_margin(Margin::symmetric(10, 6)).show(ui, |ui| {
                 ui.spacing_mut().item_spacing = vec2(6.0, 1.0);
                 ui.spacing_mut().interact_size.y = 16.0;
@@ -1496,9 +1549,22 @@ impl App {
                         });
                     }
                 });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().interact_size.y = 32.0;
+                    note = cfg!(target_os = "android") && ui.button("Edit note").clicked();
+                    delete = ui.button("Delete").clicked();
+                });
             });
         });
         self.card_h = area.response.rect.height();
+        if note {
+            let old = pt.d.clone();
+            crate::edit_text(crate::EDIT_NOTE, "Note", &old, true, self.dark);
+        }
+        if delete {
+            self.delete_point(ctx, i);
+        }
         if close {
             self.sel = None;
         }
@@ -1593,29 +1659,39 @@ impl App {
     }
 
     fn fit_to(&mut self, rect: Rect) {
-        if let Some(d) = &self.data {
-            let mut b = d.bbox;
-            let single = d.pts.len() == 1 && self.dxf.is_none();
-            if let Some(x) = self.dxf.as_ref().and_then(|d| d.bbox()) {
-                b = (b.0.min(x.0), b.1.max(x.1), b.2.min(x.2), b.3.max(x.3));
-            }
-            self.cx = (b.0 + b.1) / 2.0;
-            self.cy = (b.2 + b.3) / 2.0;
-            let (dx, dy) = ((b.1 - b.0).max(1e-9), (b.3 - b.2).max(1e-9));
-            self.sc = ((rect.width() as f64 / dx).min(rect.height() as f64 / dy) * 0.8).clamp(1e-9, 1e12);
-            if single {
-                self.sc = 1.0;
-            }
+        let Some(d) = &self.data else { return };
+        let empty = d.pts.is_empty() && self.dxf.is_none();
+        let geo = d.geo;
+        if empty {
+            // A new collection opens on your position, else on Cairo, about 600 m across.
+            let (lat, lon) = crate::FIX.lock().unwrap().map_or((30.0444, 31.2357), |f| (f.0, f.1));
+            let at = from_wgs84(self.proj.as_ref(), &self.wgs, geo, lat, lon).unwrap_or((lon, lat));
+            (self.cx, self.cy) = at;
+            self.ky = if geo { 1.0 / lat.to_radians().cos().max(0.2) } else { 1.0 };
+            self.sc = rect.width() as f64 / if geo { 0.006 } else { 600.0 };
+            return;
+        }
+        let mut b = if d.pts.is_empty() { self.dxf.as_ref().and_then(|x| x.bbox()).unwrap_or_default() } else { d.bbox };
+        if let Some(x) = self.dxf.as_ref().and_then(|d| d.bbox()) {
+            b = (b.0.min(x.0), b.1.max(x.1), b.2.min(x.2), b.3.max(x.3));
+        }
+        self.cx = (b.0 + b.1) / 2.0;
+        self.cy = (b.2 + b.3) / 2.0;
+        self.ky = if geo && self.cy.abs() <= 90.0 { 1.0 / self.cy.to_radians().cos().max(0.2) } else { 1.0 };
+        let (dx, dy) = ((b.1 - b.0).max(1e-9), (b.3 - b.2).max(1e-9) * self.ky);
+        self.sc = ((rect.width() as f64 / dx).min(rect.height() as f64 / dy) * 0.7).clamp(1e-9, 1e12);
+        if d.pts.len() == 1 && self.dxf.is_none() {
+            self.sc = rect.width() as f64 / if geo { 0.003 } else { 300.0 };
         }
     }
 
     fn zoom_at(&mut self, f: f64, pos: Pos2, rect: Rect) {
         let c = rect.center();
         let (ox, oy) = ((pos.x - c.x) as f64, (pos.y - c.y) as f64);
-        let (wx, wy) = (self.cx + ox / self.sc, self.cy - oy / self.sc);
+        let (wx, wy) = (self.cx + ox / self.sc, self.cy - oy / (self.sc * self.ky));
         self.sc = (self.sc * f).clamp(1e-9, 1e12);
         self.cx = wx - ox / self.sc;
-        self.cy = wy + oy / self.sc;
+        self.cy = wy + oy / (self.sc * self.ky);
     }
 
     fn pick_at(&mut self, pos: Pos2, rect: Rect) {
@@ -1624,7 +1700,7 @@ impl App {
         let mut best = (22.0f32 * 22.0, None);
         if let Some(d) = &self.data {
             for (i, pt) in d.pts.iter().enumerate() {
-                let q = pos2(c.x + ((pt.e - cx) * sc) as f32, c.y - ((pt.n - cy) * sc) as f32);
+                let q = pos2(c.x + ((pt.e - cx) * sc) as f32, c.y - ((pt.n - cy) * sc * self.ky) as f32);
                 let dd = (q.x - pos.x).powi(2) + (q.y - pos.y).powi(2);
                 if dd < best.0 {
                     best = (dd, Some(i));
@@ -1657,17 +1733,25 @@ impl App {
             self.wstart = None;
             self.zoom_at(m.zoom_delta as f64, m.center_pos, rect);
             self.cx -= m.translation_delta.x as f64 / self.sc;
-            self.cy += m.translation_delta.y as f64 / self.sc;
+            self.cy += m.translation_delta.y as f64 / (self.sc * self.ky);
         } else if !ui.input(|i| i.pointer.any_down() || i.pointer.any_released()) {
             self.pinching = false;
         }
         match self.mode {
             _ if self.pinching => {}
             Mode::Pan => {
+                if resp.long_touched() {
+                    if let Some(pos) = resp.interact_pointer_pos() {
+                        let c = rect.center();
+                        self.pending = Some((self.cx + (pos.x - c.x) as f64 / self.sc, self.cy - (pos.y - c.y) as f64 / (self.sc * self.ky)));
+                        self.sel = None;
+                        self.sheet = field::Sheet::None;
+                    }
+                }
                 if resp.dragged() {
                     let dl = resp.drag_delta();
                     self.cx -= dl.x as f64 / self.sc;
-                    self.cy += dl.y as f64 / self.sc;
+                    self.cy += dl.y as f64 / (self.sc * self.ky);
                 }
                 if resp.clicked() {
                     if let Some(pos) = resp.interact_pointer_pos() {
@@ -1691,7 +1775,7 @@ impl App {
                             let c = rect.center();
                             let rc = r.center();
                             self.cx += (rc.x - c.x) as f64 / self.sc;
-                            self.cy -= (rc.y - c.y) as f64 / self.sc;
+                            self.cy -= (rc.y - c.y) as f64 / (self.sc * self.ky);
                             let f = (rect.width() / r.width()).min(rect.height() / r.height()) as f64 * 0.95;
                             self.sc = (self.sc * f).clamp(1e-9, 1e12);
                         }
@@ -1712,26 +1796,29 @@ impl App {
             }
         }
         let Some(d) = &self.data else { return };
-        let (cx, cy, sc) = (self.cx, self.cy, self.sc);
+        let (cx, cy, sc, ky) = (self.cx, self.cy, self.sc, self.ky);
         let c = rect.center();
-        let tx = |e: f64, n: f64| pos2(c.x + ((e - cx) * sc) as f32, c.y - ((n - cy) * sc) as f32);
+        let tx = |e: f64, n: f64| pos2(c.x + ((e - cx) * sc) as f32, c.y - ((n - cy) * sc * ky) as f32);
         // map
         let mut p = p;
         let src = if d.geo { None } else { self.proj.as_ref() };
-        let degrees = d.bbox.0.abs().max(d.bbox.1.abs()) <= 180.0 && d.bbox.2.abs().max(d.bbox.3.abs()) <= 90.0;
-        if self.layer > 0 && (src.is_some() || degrees) {
-            let to_plan = |q: Pos2| (cx + (q.x - c.x) as f64 / sc, cy - (q.y - c.y) as f64 / sc);
-            self.tiles.draw(&painter, rect, self.layer, src, &self.wgs, to_plan, tx);
-            // Tiles are light, so draw on them with dark ink.
-            p = pal(false);
-            let credit = if self.layer == 1 { "\u{a9} OpenStreetMap contributors" } else { "\u{a9} OpenStreetMap, SRTM | OpenTopoMap (CC-BY-SA)" };
-            let g = painter.layout_no_wrap(credit.into(), FontId::new(10.0, FontFamily::Proportional), p.text);
-            let at = rect.left_top() + vec2(4.0, 4.0);
-            painter.rect_filled(Rect::from_min_size(at, g.size()).expand(2.0), 3.0, Color32::from_white_alpha(220));
+        let degrees = d.geo || d.bbox.0.abs().max(d.bbox.1.abs()) <= 180.0 && d.bbox.2.abs().max(d.bbox.3.abs()) <= 90.0;
+        let mapped = self.layer > 0 && (src.is_some() || degrees);
+        if mapped {
+            let to_plan = |q: Pos2| (cx + (q.x - c.x) as f64 / sc, cy - (q.y - c.y) as f64 / (sc * ky));
+            let night = self.dark && self.layer == 1;
+            // Shown where tiles have not arrived (loading or offline).
+            painter.rect_filled(rect, 0.0, if night { Color32::from_rgb(27, 29, 32) } else { Color32::from_rgb(236, 234, 229) });
+            self.tiles.draw(&painter, rect, self.layer, night, src, &self.wgs, to_plan, tx);
+            // Ink that reads on the tiles underneath.
+            p = Pal { accent: p.accent, ..pal(night || self.layer == 2) };
+            let g = painter.layout_no_wrap(map::credit(self.layer).into(), FontId::new(9.5, FontFamily::Proportional), p.text);
+            let at = rect.left_bottom() + vec2(6.0, -g.size().y - 5.0);
+            painter.rect_filled(Rect::from_min_size(at, g.size()).expand(2.0), 4.0, p.panel.gamma_multiply(0.8));
             painter.galley(at, g, p.text);
         }
         // grid
-        if self.o.grid {
+        if self.o.grid && !mapped {
             let want = STEPS[self.o.step].1;
             let mut s = want;
             if s <= 0.0 || s * sc < 8.0 {
@@ -1741,12 +1828,12 @@ impl App {
                 s = pw * if f <= 1.0 { 1.0 } else if f <= 2.0 { 2.0 } else if f <= 5.0 { 5.0 } else { 10.0 };
             }
             let (x0, x1) = (cx - rect.width() as f64 / 2.0 / sc, cx + rect.width() as f64 / 2.0 / sc);
-            let (y0, y1) = (cy - rect.height() as f64 / 2.0 / sc, cy + rect.height() as f64 / 2.0 / sc);
+            let (y0, y1) = (cy - rect.height() as f64 / 2.0 / (sc * ky), cy + rect.height() as f64 / 2.0 / (sc * ky));
             let (ix0, ix1, iy0, iy1) = ((x0 / s).ceil() as i64, (x1 / s).floor() as i64, (y0 / s).ceil() as i64, (y1 / s).floor() as i64);
             if ix1 - ix0 < 500 && iy1 - iy0 < 500 {
                 let dec = (-s.log10().floor() as i32 + 0).max(0) as usize;
                 let xs = |i: i64| c.x + ((i as f64 * s - cx) * sc) as f32;
-                let ys = |j: i64| c.y - ((j as f64 * s - cy) * sc) as f32;
+                let ys = |j: i64| c.y - ((j as f64 * s - cy) * sc * ky) as f32;
                 match self.o.style {
                     0 => {
                         for i in ix0..=ix1 {
@@ -1804,7 +1891,8 @@ impl App {
                     last = q;
                 }
             }
-            painter.add(Shape::line(v, Stroke::new(2.0, p.accent)));
+            painter.add(Shape::line(v.clone(), Stroke::new(6.0, Color32::WHITE)));
+            painter.add(Shape::line(v, Stroke::new(3.0, p.accent)));
         }
         let r = MARKS[self.o.marker];
         let size = (rect.width() / 34.0).clamp(10.0, 14.0);
@@ -1818,7 +1906,8 @@ impl App {
                 continue;
             }
             last = q;
-            drawn.push(Shape::circle_filled(q, r, p.accent2));
+            drawn.push(Shape::circle_filled(q, r + 2.0, Color32::WHITE));
+            drawn.push(Shape::circle_filled(q, r, p.accent));
             if self.o.labels && labels < 600 && rect.contains(q) {
                 let mut t = pt.p.clone();
                 if self.o.desc && !pt.d.is_empty() {
@@ -1834,26 +1923,20 @@ impl App {
                 let cells: Vec<(i32, i32)> = ((at.x / 8.0) as i32..=((at.x + width) / 8.0) as i32).flat_map(|x| (((at.y - size) / 8.0) as i32..=(at.y / 8.0) as i32).map(move |y| (x, y))).collect();
                 if cells.iter().all(|c| !used.contains(c)) {
                     used.extend(cells);
-                    painter.text(at, Align2::LEFT_BOTTOM, rtl(&t), font.clone(), p.text);
+                    let g = painter.layout_no_wrap(rtl(&t), font.clone(), p.text);
+                    let bg = Rect::from_min_size(at - vec2(0.0, g.size().y), g.size()).expand2(vec2(5.0, 2.0));
+                    painter.rect_filled(bg, 8.0, p.panel.gamma_multiply(0.9));
+                    painter.galley(at - vec2(0.0, g.size().y), g, p.text);
                     labels += 1;
                 }
             }
         }
         painter.extend(drawn);
-        if let Some(i) = self.sel {
-            let q = tx(d.pts[i].e, d.pts[i].n);
-            let hair = Stroke::new(1.0, p.accent);
-            let box_r = r + 5.0;
-            for (from, to) in [
-                (pos2(rect.left(), q.y), pos2(q.x - box_r, q.y)),
-                (pos2(q.x + box_r, q.y), pos2(rect.right(), q.y)),
-                (pos2(q.x, rect.top()), pos2(q.x, q.y - box_r)),
-                (pos2(q.x, q.y + box_r), pos2(q.x, rect.bottom())),
-            ] {
-                painter.line_segment([from, to], hair);
-            }
-            painter.circle_filled(q, r, p.accent);
-            painter.rect_stroke(Rect::from_center_size(q, vec2(box_r * 2.0, box_r * 2.0)), 0.0, Stroke::new(1.5, p.accent), StrokeKind::Middle);
+        if let Some(q) = self.sel.and_then(|i| d.pts.get(i)).map(|q| tx(q.e, q.n)) {
+            field::pin(&painter, q, p.accent);
+        }
+        if let Some((e, n)) = self.pending {
+            field::pin(&painter, tx(e, n), Color32::from_rgb(37, 99, 235));
         }
         // scale bar, north arrow, cursor readout
         if self.o.scale {
@@ -1862,107 +1945,25 @@ impl App {
             let f = raw / pw;
             let l = pw * if f <= 1.0 { 1.0 } else if f <= 2.0 { 2.0 } else if f <= 5.0 { 5.0 } else { 10.0 };
             let w = (l * sc) as f32;
-            let (x, y) = (rect.right() - 68.0 - w, rect.bottom() - 30.0);
+            let (x, y) = (rect.left() + 12.0, rect.bottom() - 34.0);
             let st = Stroke::new(2.0, p.text);
             painter.add(Shape::line(vec![pos2(x, y - 5.0), pos2(x, y), pos2(x + w, y), pos2(x + w, y - 5.0)], st));
             painter.text(pos2(x + w / 2.0, y - 7.0), Align2::CENTER_BOTTOM, format!("{l}"), FontId::new(11.0, FontFamily::Proportional), p.text);
         }
         if self.o.north {
-            let (x, y) = (rect.right() - 34.0, rect.top() + 80.0);
+            let (x, y) = (rect.left() + 26.0, rect.top() + 46.0);
             painter.add(Shape::convex_polygon(vec![pos2(x, y - 22.0), pos2(x - 8.0, y + 8.0), pos2(x, y + 2.0), pos2(x + 8.0, y + 8.0)], p.text, Stroke::NONE));
             painter.text(pos2(x, y - 26.0), Align2::CENTER_BOTTOM, "N", FontId::new(12.0, bold()), p.text);
         }
-        self.cursor = resp.hover_pos().map(|h| (cx + (h.x - c.x) as f64 / sc, cy - (h.y - c.y) as f64 / sc));
-    }
-
-    /// Cursor position, else the selected point, else the view centre.
-    fn readout(&self) -> String {
-        if let Some((e, n)) = self.cursor {
-            return format!("E {e:.3}   N {n:.3}");
-        }
-        if let (Some(d), Some(i)) = (&self.data, self.sel) {
-            let pt = &d.pts[i];
-            return format!("{}   E {:.3}   N {:.3}   Z {:.3}", pt.p, pt.e, pt.n, pt.z);
-        }
-        format!("Centre   E {:.3}   N {:.3}", self.cx, self.cy)
-    }
-
-    fn toolbar(&mut self, ui: &mut Ui, p: Pal) {
-        egui::Panel::bottom("tb").exact_size(if self.bar { 58.0 } else { 40.0 }).frame(Frame::new().fill(p.panel).stroke(Stroke::new(1.0, p.line))).show(ui, |ui| {
-            ui.spacing_mut().item_spacing = vec2(4.0, 2.0);
-            // The readout stays visible when the tools are hidden.
-            let readout = self.readout();
-            if !self.bar {
-                let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 16.0), Sense::hover());
-                ui.painter().text(line.center(), Align2::CENTER_CENTER, readout, FontId::new(12.0, FontFamily::Proportional), p.muted);
-                let (r, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click());
-                icon(ui.painter(), "nav-arrow-up", Rect::from_center_size(r.center(), vec2(20.0, 20.0)), p.muted);
-                if resp.clicked() {
-                    self.bar = true;
-                }
-                return;
-            }
-            let sz = ((ui.available_width() - 26.0) / 10.0).min(38.0);
-            ui.horizontal(|ui| {
-                ui.add_space(((ui.available_width() - 10.0 * sz - 18.0) / 2.0).max(0.0));
-                ui.spacing_mut().item_spacing.x = 2.0;
-                if icon_btn(ui, "drag-hand-gesture", sz, self.mode == Mode::Pan, p).on_hover_text("Pan (P)").clicked() {
-                    self.mode = Mode::Pan;
-                }
-                if icon_btn(ui, "select-window", sz, self.mode == Mode::Win, p).on_hover_text("Zoom window (W)").clicked() {
-                    self.mode = if self.mode == Mode::Win { Mode::Pan } else { Mode::Win };
-                }
-                if icon_btn(ui, "expand", sz, false, p).on_hover_text("Zoom extents (E / Home)").clicked() {
-                    self.fit = true;
-                }
-                if icon_btn(ui, "map", sz, self.layer > 0, p).on_hover_text("Map").clicked() {
-                    self.layer = (self.layer + 1) % map::LAYERS.len();
-                    let ready = self.data.as_ref().is_some_and(|d| d.geo || self.proj.is_some() || (d.bbox.0.abs().max(d.bbox.1.abs()) <= 180.0 && d.bbox.2.abs().max(d.bbox.3.abs()) <= 90.0));
-                    if self.layer > 0 && !ready {
-                        self.toast(ui.ctx(), "Choose your source CRS in Settings to see the map.", true);
-                    } else {
-                        self.toast(ui.ctx(), format!("Map: {}", map::LAYERS[self.layer]), false);
-                    }
-                }
-                if icon_btn(ui, "zoom-in", sz, false, p).on_hover_text("Zoom in (+)").clicked() {
-                    self.sc *= 1.4;
-                }
-                if icon_btn(ui, "zoom-out", sz, false, p).on_hover_text("Zoom out (-)").clicked() {
-                    self.sc /= 1.4;
-                }
-                if icon_btn(ui, "page", sz, self.dxf.is_some(), p).on_hover_text("Add DXF").clicked() {
-                    if self.dxf.is_some() {
-                        self.dxf_panel = !self.dxf_panel;
-                        self.show_opts = false;
-                    } else {
-                        self.adding_dxf = true;
-                        crate::pick_file();
-                    }
-                }
-                if icon_btn(ui, "view-grid", sz, self.o.grid, p).on_hover_text("Grid (G)").clicked() {
-                    self.o.grid = !self.o.grid;
-                }
-                if icon_btn(ui, "eye", sz, self.show_opts, p).on_hover_text("Display options").clicked() {
-                    self.show_opts = !self.show_opts;
-                    self.dxf_panel = false;
-                }
-                if icon_btn(ui, "nav-arrow-down", sz, false, p).on_hover_text("Hide toolbar").clicked() {
-                    self.bar = false;
-                    self.dxf_panel = false;
-                    self.show_opts = false;
-                }
-            });
-            let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 16.0), Sense::hover());
-            ui.painter().text(line.center(), Align2::CENTER_CENTER, readout, FontId::new(12.0, FontFamily::Proportional), p.muted);
-        });
+        
     }
 
     fn options(&mut self, ctx: &Context, p: Pal) {
         let r = self.rect;
         if self.show_opts {
-            egui::Area::new(Id::new("opts")).order(egui::Order::Middle).pivot(Align2::RIGHT_BOTTOM).fixed_pos(r.max - vec2(10.0, 10.0)).show(ctx, |ui| {
+            egui::Area::new(Id::new("opts")).order(egui::Order::Middle).pivot(Align2::RIGHT_BOTTOM).fixed_pos(r.max - vec2(84.0, 16.0)).show(ctx, |ui| {
                 Frame::new().fill(p.panel).stroke(Stroke::new(1.0, p.line)).corner_radius(14.0).inner_margin(12.0).show(ui, |ui| {
-                    ui.set_width(250.0f32.min((r.width() - 40.0).max(160.0)));
+                    ui.set_width(250.0f32.min((r.width() - 120.0).max(160.0)));
                     ui.columns(2, |c| {
                         c[0].checkbox(&mut self.o.line, "Line");
                         c[1].checkbox(&mut self.o.labels, "Labels");
@@ -2093,10 +2094,10 @@ impl eframe::App for App {
                     self.page = Page::Home;
                     return;
                 }
-                self.toolbar(ui, p);
                 egui::CentralPanel::default().frame(Frame::NONE).show(ui, |ui| {
                     self.canvas(ui, p);
-                    self.my_dot(ui, p);
+                    self.my_dot(ui);
+                    self.map_controls(ui, p);
                 });
                 self.dxf_layers(&ctx, p);
                 if self.show_opts {
@@ -2104,6 +2105,7 @@ impl eframe::App for App {
                 } else {
                     self.popup(&ctx, p);
                 }
+                self.sheets(&ctx, p);
             }
             Page::Review => self.review_ui(ui, p),
         });

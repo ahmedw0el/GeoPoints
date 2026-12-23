@@ -121,3 +121,33 @@ pub fn penzd(pts: &[Pt]) -> String {
         .collect()
 }
 
+
+fn xml(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+/// `ll` holds (longitude, latitude) for each point.
+pub fn csv(pts: &[Pt], ll: &[(f64, f64)]) -> String {
+    let q = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
+    let mut o = String::from("Point,Latitude,Longitude,East,North,Z,Description\n");
+    for (p, (lon, lat)) in pts.iter().zip(ll) {
+        o.push_str(&format!("{},{lat:.8},{lon:.8},{},{},{},{}\n", q(&p.p), p.e, p.n, p.z, q(&p.d)));
+    }
+    o
+}
+
+pub fn kml(pts: &[Pt], ll: &[(f64, f64)]) -> String {
+    let mut o = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<kml xmlns=\"http://www.opengis.net/kml/2.2\"><Document>\n");
+    for (p, (lon, lat)) in pts.iter().zip(ll) {
+        o.push_str(&format!("<Placemark><name>{}</name><description>{}</description><Point><coordinates>{lon:.8},{lat:.8},{}</coordinates></Point></Placemark>\n", xml(&p.p), xml(&p.d), p.z));
+    }
+    o + "</Document></kml>\n"
+}
+
+pub fn gpx(pts: &[Pt], ll: &[(f64, f64)]) -> String {
+    let mut o = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<gpx version=\"1.1\" creator=\"GeoPoints\" xmlns=\"http://www.topografix.com/GPX/1/1\">\n");
+    for (p, (lon, lat)) in pts.iter().zip(ll) {
+        o.push_str(&format!("<wpt lat=\"{lat:.8}\" lon=\"{lon:.8}\"><ele>{}</ele><name>{}</name><desc>{}</desc></wpt>\n", p.z, xml(&p.p), xml(&p.d)));
+    }
+    o + "</gpx>\n"
+}

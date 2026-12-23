@@ -28,6 +28,12 @@ pub(crate) static EDITED: Mutex<Option<(i32, String)>> = Mutex::new(None);
 pub(crate) const EDIT_FILE: i32 = 0;
 pub(crate) const EDIT_CRS: i32 = 1;
 pub(crate) const EDIT_NAME: i32 = 2;
+pub(crate) const EDIT_POINT: i32 = 3;
+pub(crate) const EDIT_NOTE: i32 = 4;
+/// Location read from a chosen photo: latitude, longitude, altitude, file name.
+pub(crate) static PHOTO: Mutex<Option<(f64, f64, f64, String)>> = Mutex::new(None);
+/// Altitude of the latest fix (NaN if unknown) and when it arrived.
+pub(crate) static FIX_INFO: Mutex<Option<(f64, std::time::Instant)>> = Mutex::new(None);
 pub(crate) static BACK: AtomicBool = AtomicBool::new(false);
 pub(crate) static HOME: AtomicBool = AtomicBool::new(true);
 /// System bar / cutout / keyboard insets in physical pixels: left, top, right, bottom.
@@ -49,7 +55,19 @@ pub(crate) fn system_dark() -> Option<bool> {
 
 pub(crate) fn has_files() -> bool {
     #[cfg(target_os = "android")]
-    return android::get("hasFiles") == Some(1);
+    {
+        // Asking Android is slow, and this is called on every frame: remember it for a second.
+        static LAST: Mutex<Option<(std::time::Instant, bool)>> = Mutex::new(None);
+        let mut last = LAST.lock().unwrap();
+        match *last {
+            Some((t, v)) if t.elapsed().as_secs() < 1 => v,
+            _ => {
+                let v = android::get("hasFiles") == Some(1);
+                *last = Some((std::time::Instant::now(), v));
+                v
+            }
+        }
+    }
     #[cfg(not(target_os = "android"))]
     true
 }
@@ -86,6 +104,17 @@ pub(crate) fn ask_location() {
 pub(crate) fn share(p: &Path) {
     #[cfg(target_os = "android")]
     android::share(&p.to_string_lossy());
+}
+
+pub(crate) fn pick_photo() {
+    #[cfg(target_os = "android")]
+    android::get("openPhoto");
+}
+
+#[allow(unused_variables)]
+pub(crate) fn keep_awake(on: bool) {
+    #[cfg(target_os = "android")]
+    android::call_bool("keepAwake", on);
 }
 
 pub(crate) fn open_system() {
@@ -166,7 +195,7 @@ pub(crate) fn cfg_path() -> PathBuf {
 pub(crate) fn pick_file() {
     std::thread::spawn(|| {
         if let Some(f) = rfd::FileDialog::new()
-            .add_filter("Points (TXT, CSV, KML)", &["txt", "csv", "kml", "xyz", "pts"])
+            .add_filter("Points (TXT, CSV, KML, GPX)", &["txt", "csv", "kml", "gpx", "xyz", "pts"])
             .add_filter("DXF drawing", &["dxf"])
             .add_filter("All files", &["*"])
             .pick_file()
@@ -352,8 +381,18 @@ pub(crate) mod android {
     }
 
     #[no_mangle]
-    pub extern "system" fn Java_com_geopoints_MainActivity_nativeLocation(_env: JNIEnv, _this: JObject, lat: f64, lon: f64, acc: f32) {
+    pub extern "system" fn Java_com_geopoints_MainActivity_nativeLocation(_env: JNIEnv, _this: JObject, lat: f64, lon: f64, acc: f32, alt: f64) {
+        *crate::FIX_INFO.lock().unwrap() = Some((alt, std::time::Instant::now()));
         *crate::FIX.lock().unwrap() = Some((lat, lon, acc));
+        if let Some(c) = crate::CTX.get() {
+            c.request_repaint();
+        }
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_com_geopoints_MainActivity_nativePhoto(mut env: JNIEnv, _this: JObject, lat: f64, lon: f64, alt: f64, name: JString) {
+        let n: String = env.get_string(&name).map(|s| s.into()).unwrap_or_default();
+        *crate::PHOTO.lock().unwrap() = Some((lat, lon, alt, n));
         if let Some(c) = crate::CTX.get() {
             c.request_repaint();
         }
